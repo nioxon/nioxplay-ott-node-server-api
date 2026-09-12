@@ -1,0 +1,225 @@
+<?php
+namespace App\Services;
+
+use Illuminate\Support\Facades\Http;
+use App\Models\Campaign;
+use App\Models\Creative;
+use App\Models\AdLog;
+
+class SyncService
+{
+    protected $apiUrl;
+    protected $deviceId;
+    protected $apiToken;
+
+    public function __construct()
+    {
+        $this->apiUrl = config('nioxads.api_url'); // set in config
+        $this->deviceId = config('nioxads.device_id');
+        $this->apiToken = config('nioxads.api_token');
+    }
+
+    public function sync()
+    {
+        if (!app(NetworkService::class)->isOnline()) {
+            \Log::warning('[SyncService] Device is detected as OFFLINE. Skipping sync.');
+            return false; // 🚫 no internet → skip
+        }
+
+        try {
+            $lastSyncRaw = setting('last_sync') ?? now()->subDays(1);
+            
+            // 🛡️ Sanitize lastSync to guarantee string payload
+            if (is_array($lastSyncRaw) || is_object($lastSyncRaw)) {
+                $lastSync = method_exists($lastSyncRaw, 'toDateTimeString') ? $lastSyncRaw->toDateTimeString() : json_encode($lastSyncRaw);
+            } else {
+                $lastSync = (string) $lastSyncRaw;
+            }
+
+            \Log::info('[SyncService] Starting sync...', ['device_id' => $this->deviceId, 'api_url' => $this->apiUrl, 'last_sync' => $lastSync]);
+
+            // 🔥 Get unsynced local logs to push to the global server
+            $unsyncedLogs = AdLog::where('is_synced', false)->get();
+
+            // ⬆️ 1. PUSH OFFLINE LOGS FIRST
+            if ($unsyncedLogs->count() > 0) {
+                \Log::info('[SyncService] Pushing ' . $unsyncedLogs->count() . ' offline logs to Cloud...');
+                
+                $batchUuid = \Illuminate\Support\Str::uuid()->toString();
+                $logsPayload = $unsyncedLogs->map(function ($log) {
+                    return [
+                        'event_uuid' => \Illuminate\Support\Str::uuid()->toString(),
+                        'event_type' => $log->event,
+                        'occurred_at' => $log->played_at ? $log->played_at->toIso8601String() : now()->toIso8601String(),
+                        'campaign_id' => $log->campaign_id,
+                        'creative_id' => $log->creative_id,
+                        'payload' => [
+                            'session_id' => $log->session_id,
+                            'ip_address' => $log->ip_address,
+                            'mobile' => $log->mobile,
+                        ]
+                    ];
+                })->toArray();
+
+                $logResponse = Http::withoutVerifying()->asJson()
+                    ->timeout(30)
+                    ->withHeaders([
+                        'X-Device-UID' => $this->deviceId,
+                        'X-Device-Secret' => $this->apiToken,
+                    ])->post($this->apiUrl.'/api/v1/device/sync', [
+                        'device_id' => $this->deviceId,
+                        'device_uid' => $this->deviceId,
+                        'api_token' => $this->apiToken,
+                        'device_secret' => $this->apiToken,
+                        'batch_uuid' => $batchUuid,
+                        'sent_at' => now()->toIso8601String(),
+                        'logs'      => $logsPayload
+                    ]);
+
+                if ($logResponse->successful()) {
+                    AdLog::whereIn('id', $unsyncedLogs->pluck('id'))->update(['is_synced' => true]);
+                    \Log::info('[SyncService] Push logs response successful.', ['status' => $logResponse->status(), 'response' => $logResponse->json()]);
+                } elseif ($logResponse->status() === 404 || strpos($logResponse->body(), 'Invalid device') !== false) {
+                    \Log::warning('[SyncService] Push skipped. Invalid device or not found on Master Server.', ['device_id' => $this->deviceId, 'response' => $logResponse->json()]);
+                } else {
+                    \Log::error('[SyncService] Failed to push logs.', ['status' => $logResponse->status(), 'response' => $logResponse->body()]);
+                }
+            }
+
+            // ⬇️ 2. DOWNLOAD CAMPAIGNS AND CREATIVES
+            $response = Http::withoutVerifying()->asJson()
+                ->timeout(30)
+                ->withHeaders([
+                    'X-Device-UID' => $this->deviceId,
+                    'X-Device-Secret' => $this->apiToken,
+                ])->post($this->apiUrl.'/api/v1/device/pull', [
+                    'device_id' => $this->deviceId,
+                    'device_uid' => $this->deviceId, 
+                    'api_token' => $this->apiToken,
+                    'device_secret' => $this->apiToken,
+                    'last_sync' => $lastSync
+                ]);
+
+            if ($response->status() === 404) {
+                \Log::warning('[SyncService] Pull skipped. Device not found on Master Server.', ['device_id' => $this->deviceId]);
+                return false;
+            } elseif (!$response->successful()) {
+                \Log::error('[SyncService] Master Server API Failed', ['status' => $response->status(), 'response' => $response->body()]);
+                return false;
+            }
+            \Log::info('[SyncService] Pull data response successful.', ['status' => $response->status(), 'response' => $response->json()]);
+
+            $responseData = $response->json();
+            $data = $responseData['data'] ?? [];
+
+            // 🛡️ Safely fallback to empty arrays if no campaigns exist yet
+            $campaigns  = $data['campaigns'] ?? [];
+            $creatives  = [];
+            
+            $serverTimeRaw = $data['server_time'] ?? now();
+            if (is_array($serverTimeRaw) || is_object($serverTimeRaw)) {
+                $serverTime = method_exists($serverTimeRaw, 'toDateTimeString') ? $serverTimeRaw->toDateTimeString() : json_encode($serverTimeRaw);
+            } else {
+                $serverTime = (string) $serverTimeRaw;
+            }
+            
+            // 🛡️ Get valid columns from local databases to prevent 'Unknown column' SQL errors forever
+            $validCampaignColumns = array_flip(\Illuminate\Support\Facades\Schema::getColumnListing('campaigns'));
+            $validCreativeColumns = array_flip(\Illuminate\Support\Facades\Schema::getColumnListing('creatives'));
+
+            // 🔥 Save campaigns
+            foreach ($campaigns as $c) {
+                
+                // 🚀 Extract nested creatives from the Cloud Server payload
+                if (isset($c['creatives']) && is_array($c['creatives'])) {
+                    foreach ($c['creatives'] as $cr) {
+                        $cr['campaign_id'] = $c['id']; // Bind creative to this campaign
+                        $creatives[] = $cr;
+                    }
+                }
+                
+                // 🚀 Map and provide default values for fields that don't have default values in the local table
+                if (isset($c['type'])) {
+                    $c['format'] = in_array($c['type'], ['banner', 'image']) ? 'banner' : 'video';
+                }
+                if (isset($c['start_at'])) {
+                    $c['start_date'] = date('Y-m-d', strtotime($c['start_at']));
+                }
+                if (isset($c['end_at'])) {
+                    $c['end_date'] = date('Y-m-d', strtotime($c['end_at']));
+                }
+                if (!isset($c['ad_type'])) {
+                    $c['ad_type'] = 'digital';
+                }
+                if (!isset($c['category'])) {
+                    $c['category'] = 'Other';
+                }
+                if (!isset($c['status'])) {
+                    $c['status'] = 'active';
+                }
+
+                // 🚀 Remove the nested array so Eloquent doesn't crash trying to save it!
+                unset($c['creatives']);
+                unset($c['type']); // 🛡️ Drop 'type' field to prevent SQL Unknown Column error
+
+                // 🛡️ Keep only the fields that actually exist in your local 'campaigns' database table
+                $c = array_intersect_key($c, $validCampaignColumns);
+
+                // 🛡️ Prevent Array/Object to String conversion
+                foreach ($c as $key => $val) {
+                    if (is_array($val) || is_object($val)) {
+                        $c[$key] = json_encode($val);
+                    }
+                }
+                Campaign::updateOrCreate(
+                    ['id' => $c['id']],
+                    $c
+                );
+            }
+
+            // 🔥 Save creatives
+            foreach ($creatives as $cr) {
+                // � Map API fields to local database columns
+                if (isset($cr['url'])) {
+                    $cr['file_url'] = $cr['url'];
+                }
+
+                // �🛡️ Keep only the fields that actually exist in your local 'creatives' database table
+                $cr = array_intersect_key($cr, $validCreativeColumns);
+
+                // 🛡️ Prevent Array/Object to String conversion
+                foreach ($cr as $key => $val) {
+                    if (is_array($val) || is_object($val)) {
+                        $cr[$key] = json_encode($val);
+                    }
+                }
+                Creative::updateOrCreate(
+                    ['id' => $cr['id']],
+                    $cr
+                );
+            }
+
+            // 🔥 Save last sync
+            try {
+                // 🛡️ Use standard key-value parameters instead of an array.
+                // Passing an array `['last_sync' => $time]` to a custom setting() helper causes a 
+                // SQL query binding error, crashing Laravel with an "Array to string conversion" at line 1091.
+                setting('last_sync', $serverTime);
+            } catch (\Throwable $t) {
+                \Log::warning('[SyncService] Failed to save last_sync setting.', ['error' => $t->getMessage()]);
+            }
+
+            // 🔥 Trigger media download
+            $activeIds = collect($creatives)->pluck('id')->toArray();
+
+            app(MediaDownloadService::class)->syncMedia($activeIds);
+
+            \Log::info('[SyncService] Sync completed successfully. Download queued for ' . count($activeIds) . ' creatives.');
+            return true;
+
+        } catch (\Exception $e) {
+            \Log::error('[SyncService] Exception occurred: ' . $e->getMessage() . ' at line ' . $e->getLine());
+            return false;
+        }
+    }
+}

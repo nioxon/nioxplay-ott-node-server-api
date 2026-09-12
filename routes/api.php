@@ -1,0 +1,119 @@
+<?php
+
+use App\Http\Controllers\DeviceAdController;
+use App\Http\Controllers\Api\DeviceSyncController;
+use App\Http\Controllers\Api\AdminApiController;
+use App\Http\Controllers\Api\AppApiController;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+/*
+|--------------------------------------------------------------------------
+| API Routes
+|--------------------------------------------------------------------------
+|
+| Here is where you can register API routes for your application. These
+| routes are loaded by the bootstrap/app.php file within a group which
+| is assigned the "api" middleware group. Enjoy building your API!
+|
+*/
+
+Route::middleware('auth:sanctum')->get('/user', function (Request $request) {
+    return $request->user();
+});
+
+Route::prefix('v1')->group(function () {
+
+    // =========================================================================
+    // HYBRID CLOUD TO LOCAL SYNC
+    // =========================================================================
+    Route::get('/sync/cloud-data', [\App\Http\Controllers\Api\CloudSyncController::class, 'export']);
+
+    // =========================================================================
+    // NIOX ADS & DEVICE SYNC
+    // =========================================================================
+    Route::prefix('device')->group(function () {
+        Route::post('/sync', [DeviceSyncController::class, 'sync']);
+        Route::post('/sync-logs', [DeviceSyncController::class, 'syncLogs']);
+        Route::post('/impression', [DeviceAdController::class, 'impression']);
+        Route::post('/click', [DeviceAdController::class, 'click']);
+        Route::get('/play-ad/{id}', [DeviceAdController::class, 'play']);
+
+        // 💡 TIP: SyncService.php & HeartbeatService.php make calls to these missing endpoints:
+        Route::post('/pull', [DeviceSyncController::class, 'pull']);
+        Route::post('/heartbeat', [DeviceSyncController::class, 'heartbeat']);
+    });
+
+    // =========================================================================
+    // APP INIT & SETTINGS
+    // =========================================================================
+    Route::get('/', [AppApiController::class, 'index']);
+    Route::post('app_details', [AppApiController::class, 'app_details']);
+
+    // =========================================================================
+    // AUTHENTICATION
+    // =========================================================================
+    Route::post('login', [AppApiController::class, 'postSignup']);
+    Route::post('forgot_password', [AppApiController::class, 'forgot_password']);
+    Route::post('ads', [AppApiController::class, 'ads']);
+    Route::post('ad_impression', [DeviceAdController::class, 'impression']);
+    Route::post('ad_click', [DeviceAdController::class, 'click']);
+   
+    // =========================================================================
+    // CONTENT CATALOG (MOVIES, SHOWS, MASALA)
+    // =========================================================================
+    Route::post('home', [AppApiController::class, 'home']);
+    Route::post('home_collections', [AppApiController::class, 'home_collections']);
+    Route::post('languages', [AppApiController::class, 'languages']);
+    Route::post('genres', [AppApiController::class, 'genres']);
+    Route::post('search', [AppApiController::class, 'search']);
+
+    Route::post('shows', [AppApiController::class, 'shows']);
+    Route::post('shows_by_language', [AppApiController::class, 'shows_by_language']);
+    Route::post('shows_by_genre', [AppApiController::class, 'shows_by_genre']);
+    Route::post('show_details', [AppApiController::class, 'show_details']);
+    Route::post('seasons', [AppApiController::class, 'seasons']);
+    Route::post('episodes', [AppApiController::class, 'episodes']);
+    Route::post('episodes_recently_watched', [AppApiController::class, 'episodes_recently_watched']);
+
+    Route::post('movies', [AppApiController::class, 'movies']);
+    Route::post('movies_by_language', [AppApiController::class, 'movies_by_language']);
+    Route::post('movies_by_genre', [AppApiController::class, 'movies_by_genre']);
+    Route::post('movies_details', [AppApiController::class, 'movies_details']);
+
+    // =========================================================================
+    // MASALA (SHORT CLIPS/VIDEOS)
+    // =========================================================================
+    Route::post('masala', [AppApiController::class, 'masala']);
+    Route::post('masala_by_language', [AppApiController::class, 'masala_by_language']);
+    Route::post('masala_by_genre', [AppApiController::class, 'masala_by_genre']);
+    Route::post('masala_details', [AppApiController::class, 'masala_details']);
+    Route::post('masala_seasons', [AppApiController::class, 'masala_seasons']);
+    Route::post('masala_episodes', [AppApiController::class, 'masala_episodes']);
+    Route::post('masala_episodes_recently_watched', [AppApiController::class, 'masala_episodes_recently_watched']);
+
+    Route::post('actor_details', [AppApiController::class, 'actor_details']);
+    Route::post('director_details', [AppApiController::class, 'director_details']);
+
+    // New Filter
+    Route::post('lang_genre_cat_list', [AppApiController::class, 'lang_genre_cat_list']);
+    Route::post('movies_filter', [AppApiController::class, 'movies_filter']);
+    Route::post('shows_filter', [AppApiController::class, 'shows_filter']);
+    Route::post('masala_filter', [AppApiController::class, 'masala_filter']);
+
+    // =========================================================================
+    // PROTECTED ROUTES (Require Authentication)
+    // =========================================================================
+    Route::middleware('auth:sanctum')->group(function () {
+        Route::post('logout', [AppApiController::class, 'logout']);
+
+        // Profile & Account
+        Route::post('profile', [AppApiController::class, 'profile']);
+        Route::post('profile_update', [AppApiController::class, 'profile_update']);
+        
+        // Watchlist
+        Route::post('my_watchlist', [AppApiController::class, 'my_watchlist']);
+        Route::post('watchlist_add', [AppApiController::class, 'watchlist_add']);
+        Route::post('watchlist_remove', [AppApiController::class, 'watchlist_remove']);
+    });
+});
