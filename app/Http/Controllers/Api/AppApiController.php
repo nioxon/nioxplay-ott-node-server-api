@@ -2889,4 +2889,83 @@ class AppApiController extends Controller
         ));
     }
 
+    /**
+     * 🎬 Creator Content & Expanded Media Catalog (Podcasts, Documentaries, Devotionals, News, Short Movies)
+     */
+    public function creatorContent(Request $request)
+    {
+        $type = $request->input('type');
+        $query = \App\Models\CreatorContent::where('approval_status', 'approved');
+        if ($type && $type !== 'all') {
+            $query->where('type', $type);
+        }
+        $contents = $query->latest()->get();
+
+        $list = $contents->map(function ($item) {
+            $videoUrl = $item->video_url;
+            if (!empty($item->local_video_path) && \Illuminate\Support\Facades\Storage::disk('public')->exists($item->local_video_path)) {
+                $videoUrl = asset('storage/' . $item->local_video_path);
+            }
+
+            $imageUrl = $item->thumbnail;
+            if (!empty($item->local_thumbnail_path) && \Illuminate\Support\Facades\Storage::disk('public')->exists($item->local_thumbnail_path)) {
+                $imageUrl = asset('storage/' . $item->local_thumbnail_path);
+            }
+
+            return [
+                'id' => $item->id,
+                'content_id' => $item->id,
+                'video_slug' => \Illuminate\Support\Str::slug($item->title) . '-' . $item->id,
+                'movie_title' => $item->title,
+                'title' => $item->title,
+                'movie_image' => $imageUrl,
+                'image' => $imageUrl,
+                'type' => $item->type,
+                'genre' => $item->genre,
+                'movie_duration' => $item->duration,
+                'duration' => $item->duration,
+                'movie_access' => 'Free',
+                'video_url' => $videoUrl,
+                'data_size_mb' => $item->data_size_mb ?: 500,
+                'reward_coins' => $item->reward_coins ?: 20,
+                'views' => $item->views,
+                'description' => $item->synopsis,
+            ];
+        });
+
+        return Response::json([
+            'Niox_Play_App' => $list,
+            'status_code' => 200
+        ]);
+    }
+
+    public function podcasts(Request $request)
+    {
+        $request->merge(['type' => 'podcast']);
+        return $this->creatorContent($request);
+    }
+
+    public function documentaries(Request $request)
+    {
+        $request->merge(['type' => 'documentary']);
+        return $this->creatorContent($request);
+    }
+
+    public function devotionals(Request $request)
+    {
+        $request->merge(['type' => 'devotional']);
+        return $this->creatorContent($request);
+    }
+
+    public function newsCatalog(Request $request)
+    {
+        $request->merge(['type' => 'news']);
+        return $this->creatorContent($request);
+    }
+
+    public function shortMovies(Request $request)
+    {
+        $request->merge(['type' => 'short_movie']);
+        return $this->creatorContent($request);
+    }
 }

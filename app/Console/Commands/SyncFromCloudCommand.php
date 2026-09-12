@@ -214,6 +214,19 @@ class SyncFromCloudCommand extends Command
             }
         }
 
+        // Creator contents (Podcasts, Documentaries, Devotionals, News, Short Movies)
+        if (\Illuminate\Support\Facades\Schema::hasTable('creator_contents')) {
+            $creatorContents = DB::table('creator_contents')->get();
+            foreach ($creatorContents as $c) {
+                $fields = ['video_url', 'trailer_url', 'thumbnail', 'thumbnail_url', 'poster_url'];
+                foreach ($fields as $field) {
+                    if (!empty($c->$field)) {
+                        $urls[] = $c->$field;
+                    }
+                }
+            }
+        }
+
         return array_unique(array_filter($urls));
     }
 
@@ -226,19 +239,31 @@ class SyncFromCloudCommand extends Command
             return;
         }
 
-        $bucket = $settings->aws_bucket ?? 'NioxPlay';
+        $bucket = $settings->aws_bucket ?? env('AWS_BUCKET', 'NioxPlay');
         $relativePath = null;
 
-        // Parse absolute S3/local URLs or relative paths
+        // Parse absolute S3/B2/local URLs or relative paths
         if (str_starts_with($url, 'http://') || str_starts_with($url, 'https://')) {
-            if (!empty($bucket) && str_contains($url, '/' . $bucket . '/')) {
-                $parts = explode('/' . $bucket . '/', $url, 2);
-                $relativePath = $parts[1] ?? null;
+            if (str_contains($url, 'backblazeb2.com')) {
+                // Backblaze B2 URL (path-style, virtual host, or native f005)
+                if (!empty($bucket) && str_contains($url, '/' . $bucket . '/')) {
+                    $parts = explode('/' . $bucket . '/', $url, 2);
+                    $relativePath = $parts[1] ?? null;
+                } elseif (str_contains($url, '/file/' . $bucket . '/')) {
+                    $parts = explode('/file/' . $bucket . '/', $url, 2);
+                    $relativePath = $parts[1] ?? null;
+                } else {
+                    $parsed = parse_url($url, PHP_URL_PATH);
+                    $relativePath = ltrim($parsed, '/');
+                    if (!empty($bucket) && str_starts_with($relativePath, $bucket . '/')) {
+                        $relativePath = substr($relativePath, strlen($bucket) + 1);
+                    }
+                }
             } elseif (str_contains($url, '/storage/')) {
                 $parts = explode('/storage/', $url, 2);
                 $relativePath = $parts[1] ?? null;
             } else {
-                // Ignore external third-party links (e.g. YouTube, TMDb)
+                // External third-party links (e.g. YouTube, TMDb, Unsplash)
                 return;
             }
         } else {
@@ -249,27 +274,33 @@ class SyncFromCloudCommand extends Command
             return;
         }
 
-        // TODO(security): Path traversal defense
-        // Strip out traversal symbols to keep writing sandboxed inside the public directory
+        // Strip query string (such as presigned tokens) for local disk path storage
+        $relativePath = strtok($relativePath, '?');
+
+        // Path traversal defense
         $relativePath = str_replace(['..', '//'], ['', '/'], $relativePath);
         $relativePath = ltrim($relativePath, '/');
 
         // Check if file already exists in local storage
         if (Storage::disk('public')->exists($relativePath)) {
+            $this->updateLocalReferencePaths($relativePath);
             return;
         }
 
         try {
             $fileContents = null;
 
-            // 1. If stored on S3/B2, download via S3 Client (transiently configured)
-            if ($settings && $settings->storage_disk === 's3' && (empty($url) || str_contains($url, '/' . $bucket . '/'))) {
-                $fileContents = Storage::disk('s3')->get($relativePath);
+            // 1. If stored on Backblaze B2 / S3, download via S3 Client (transiently configured)
+            if (($settings && $settings->storage_disk === 's3') || config('filesystems.disks.s3.key')) {
+                try {
+                    $fileContents = Storage::disk('s3')->get($relativePath);
+                } catch (\Throwable $s3Ex) {
+                    // Fall back to HTTP
+                }
             }
 
-            // 2. Fall back to downloading via standard HTTP request if S3 fails or is not used
+            // 2. Fall back to downloading via HTTP request (works seamlessly if $url is presigned)
             if (!$fileContents) {
-                // If it is a relative path and we have no S3 configuration, we need the cloud URL
                 $downloadUrl = $url;
                 if (!str_starts_with($url, 'http')) {
                     $serverUrl = config('services.cloud_sync.server_url');
@@ -284,11 +315,35 @@ class SyncFromCloudCommand extends Command
 
             if ($fileContents) {
                 Storage::disk('public')->put($relativePath, $fileContents);
+                $this->updateLocalReferencePaths($relativePath);
             } else {
                 Log::warning("[CloudSync] Could not retrieve file contents for media asset: " . $url);
             }
         } catch (\Exception $e) {
             Log::error("[CloudSync] Failed to download media file: " . $url . " | Error: " . $e->getMessage());
         }
+    }
+
+    /**
+     * Updates local file paths for creator contents so edge passengers stream locally
+     */
+    protected function updateLocalReferencePaths($relativePath)
+    {
+        if (!\Illuminate\Support\Facades\Schema::hasTable('creator_contents')) {
+            return;
+        }
+
+        // Match video
+        DB::table('creator_contents')
+            ->where('video_url', 'like', '%' . $relativePath . '%')
+            ->update(['local_video_path' => $relativePath]);
+
+        // Match thumbnail
+        DB::table('creator_contents')
+            ->where(function ($q) use ($relativePath) {
+                $q->where('thumbnail', 'like', '%' . $relativePath . '%')
+                  ->orWhere('thumbnail_url', 'like', '%' . $relativePath . '%');
+            })
+            ->update(['local_thumbnail_path' => $relativePath]);
     }
 }

@@ -102,6 +102,16 @@ Route::prefix('v1')->group(function () {
     Route::post('masala_filter', [AppApiController::class, 'masala_filter']);
 
     // =========================================================================
+    // EXPANDED MEDIA CATALOG (PODCASTS, DOCUMENTARIES, DEVOTIONALS, NEWS, SHORTS)
+    // =========================================================================
+    Route::post('creator_content', [AppApiController::class, 'creatorContent']);
+    Route::post('podcasts', [AppApiController::class, 'podcasts']);
+    Route::post('documentaries', [AppApiController::class, 'documentaries']);
+    Route::post('devotionals', [AppApiController::class, 'devotionals']);
+    Route::post('news', [AppApiController::class, 'newsCatalog']);
+    Route::post('short_movies', [AppApiController::class, 'shortMovies']);
+
+    // =========================================================================
     // PROTECTED ROUTES (Require Authentication)
     // =========================================================================
     Route::middleware('auth:sanctum')->group(function () {

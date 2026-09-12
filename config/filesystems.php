@@ -60,17 +60,29 @@ return [
 
         's3' => [
             'driver' => 's3',
-            'key' => env('AWS_ACCESS_KEY_ID'),
-            'secret' => env('AWS_SECRET_ACCESS_KEY'),
-            'region' => env('AWS_DEFAULT_REGION'),
-            'bucket' => env('AWS_BUCKET'),
-            'url' => env('AWS_URL'),
-            'endpoint' => env('AWS_ENDPOINT'),
-            'use_path_style_endpoint' => env('AWS_USE_PATH_STYLE_ENDPOINT', false),
-            'throw' => true,
+            'key' => env('BACKBLAZE_KEY_ID', env('AWS_ACCESS_KEY_ID')),
+            'secret' => env('BACKBLAZE_APPLICATION_KEY', env('AWS_SECRET_ACCESS_KEY')),
+            'region' => env('BACKBLAZE_REGION', env('AWS_DEFAULT_REGION', 'us-east-005')),
+            'bucket' => env('BACKBLAZE_BUCKET', env('AWS_BUCKET')),
+            'url' => env('CDN_URL', env('BACKBLAZE_CDN_URL', env('BACKBLAZE_URL', env('AWS_URL')))),
+            'endpoint' => env('BACKBLAZE_ENDPOINT', env('AWS_ENDPOINT', 'https://s3.us-east-005.backblazeb2.com')),
+            'use_path_style_endpoint' => env('BACKBLAZE_USE_PATH_STYLE_ENDPOINT', env('AWS_USE_PATH_STYLE_ENDPOINT', true)),
+            'throw' => false,
             'report' => false,
         ],
 
+        'b2' => [
+            'driver' => 's3',
+            'key' => env('BACKBLAZE_KEY_ID', env('AWS_ACCESS_KEY_ID')),
+            'secret' => env('BACKBLAZE_APPLICATION_KEY', env('AWS_SECRET_ACCESS_KEY')),
+            'region' => env('BACKBLAZE_REGION', env('AWS_DEFAULT_REGION', 'us-east-005')),
+            'bucket' => env('BACKBLAZE_BUCKET', env('AWS_BUCKET')),
+            'url' => env('CDN_URL', env('BACKBLAZE_CDN_URL', env('BACKBLAZE_URL', env('AWS_URL')))),
+            'endpoint' => env('BACKBLAZE_ENDPOINT', env('AWS_ENDPOINT', 'https://s3.us-east-005.backblazeb2.com')),
+            'use_path_style_endpoint' => env('BACKBLAZE_USE_PATH_STYLE_ENDPOINT', env('AWS_USE_PATH_STYLE_ENDPOINT', true)),
+            'throw' => false,
+            'report' => false,
+        ],
     ],
 
     /*

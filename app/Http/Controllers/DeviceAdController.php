@@ -39,6 +39,8 @@ class DeviceAdController extends Controller
             AdLog::create([
                 'campaign_id' => $campaignId,
                 'creative_id' => $creativeId,
+                'content_id' => $request->content_id ?? $request->input('payload.content_id') ?? null,
+                'content_type' => $request->content_type ?? $request->input('payload.content_type') ?? null,
 
                 'device_id' => $request->device_id ?? config('app.device_id', 'BUS_001'),
 

@@ -54,8 +54,9 @@ class MediaDownloadService
                 return false;
             }
 
-            $extension = pathinfo($creative->file_url, PATHINFO_EXTENSION);
-            $filename = 'ad_' . $creative->id . ($extension ? '.' . $extension : '');
+            $cleanUrl = strtok($creative->file_url, '?');
+            $extension = pathinfo($cleanUrl, PATHINFO_EXTENSION);
+            $filename = 'ad_' . $creative->id . ($extension ? '.' . $extension : '.mp4');
             $path = 'ads/' . $filename;
 
             Storage::disk('local')->put($path, $response->body());

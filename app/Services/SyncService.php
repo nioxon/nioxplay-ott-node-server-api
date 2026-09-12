@@ -53,7 +53,11 @@ class SyncService
                         'occurred_at' => $log->played_at ? $log->played_at->toIso8601String() : now()->toIso8601String(),
                         'campaign_id' => $log->campaign_id,
                         'creative_id' => $log->creative_id,
+                        'content_id' => $log->content_id,
+                        'content_type' => $log->content_type,
                         'payload' => [
+                            'content_id' => $log->content_id,
+                            'content_type' => $log->content_type,
                             'session_id' => $log->session_id,
                             'ip_address' => $log->ip_address,
                             'mobile' => $log->mobile,
@@ -73,7 +77,8 @@ class SyncService
                         'device_secret' => $this->apiToken,
                         'batch_uuid' => $batchUuid,
                         'sent_at' => now()->toIso8601String(),
-                        'logs'      => $logsPayload
+                        'logs'      => $logsPayload,
+                        'events'    => $logsPayload
                     ]);
 
                 if ($logResponse->successful()) {
@@ -197,6 +202,26 @@ class SyncService
                     ['id' => $cr['id']],
                     $cr
                 );
+            }
+
+            // 🔥 Save approved creator contents (Podcasts, Documentaries, Devotionals, News, Short Movies, etc.)
+            $contents = $data['contents'] ?? $responseData['contents'] ?? [];
+            if (!empty($contents) && is_array($contents)) {
+                $validContentColumns = array_flip(\Illuminate\Support\Facades\Schema::getColumnListing('creator_contents'));
+                foreach ($contents as $cnt) {
+                    unset($cnt['creator']);
+                    $cnt = array_intersect_key($cnt, $validContentColumns);
+                    foreach ($cnt as $key => $val) {
+                        if (is_array($val) || is_object($val)) {
+                            $cnt[$key] = json_encode($val);
+                        }
+                    }
+                    \App\Models\CreatorContent::updateOrCreate(
+                        ['id' => $cnt['id']],
+                        $cnt
+                    );
+                }
+                \Log::info('[SyncService] Successfully synced ' . count($contents) . ' creator content items.');
             }
 
             // 🔥 Save last sync

@@ -12,6 +12,8 @@ class AdLog extends Model
     protected $fillable = [
         'campaign_id',
         'creative_id',
+        'content_id',
+        'content_type',
         'device_id',
         'session_id',
         'ip_address',
