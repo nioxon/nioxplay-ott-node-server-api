@@ -25,6 +25,26 @@ Route::middleware('auth:sanctum')->get('/user', function (Request $request) {
 Route::prefix('v1')->group(function () {
 
     // =========================================================================
+    // 📡 HEALTH & EDGE CONNECTIVITY PROBE
+    // =========================================================================
+    Route::get('/health', function () {
+        return response()->json([
+            'status' => 'healthy',
+            'server_time' => now()->toIso8601String(),
+            'platform' => 'nioxplay-local-edge-node',
+            'device_id' => config('app.device_id', 'BUS_001')
+        ]);
+    });
+    Route::get('/ping', function () {
+        return response()->json([
+            'status' => 'ok',
+            'time' => now()->toIso8601String(),
+            'edge' => true,
+            'device_id' => config('app.device_id', 'BUS_001')
+        ]);
+    });
+
+    // =========================================================================
     // HYBRID CLOUD TO LOCAL SYNC
     // =========================================================================
     Route::get('/sync/cloud-data', [\App\Http\Controllers\Api\CloudSyncController::class, 'export']);
