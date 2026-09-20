@@ -184,4 +184,46 @@ class DeviceSyncController extends Controller
             return response()->json(['status' => false, 'message' => 'Failed to sync logs'], 500);
         }
     }
+
+    /**
+     * Uplink Sync local edge node passengers to Master Cloud nioxapi
+     */
+    public function syncPassengers(Request $request)
+    {
+        try {
+            $deviceId = $request->input('device_id', config('app.device_id', 'BUS_001'));
+            $passengers = \App\Models\User::where('usertype', 'User')
+                ->latest()
+                ->limit(50)
+                ->get()
+                ->map(function ($u) {
+                    return [
+                        'mobile' => $u->phone,
+                        'name'   => $u->name,
+                        'gender' => 'unspecified',
+                        'watching_profile' => 'Edge Bus User'
+                    ];
+                })
+                ->toArray();
+
+            if (empty($passengers)) {
+                return response()->json(['status' => true, 'message' => 'No passengers to sync', 'count' => 0]);
+            }
+
+            $response = \Illuminate\Support\Facades\Http::timeout(5)->post('https://master-api.nioxon.cloud/api/admin/v1/passengers/sync-local', [
+                'device_id' => $deviceId,
+                'users'     => $passengers,
+            ]);
+
+            return response()->json([
+                'status' => $response->successful(),
+                'message' => 'Edge passengers synced to master cloud',
+                'count' => count($passengers),
+                'master_response' => $response->json()
+            ]);
+        } catch (\Exception $e) {
+            Log::error("Error syncing edge passengers to master: " . $e->getMessage());
+            return response()->json(['status' => false, 'message' => 'Uplink sync failed: ' . $e->getMessage()], 500);
+        }
+    }
 }
