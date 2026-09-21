@@ -15,10 +15,16 @@ class AdLog extends Model
         'content_id',
         'content_type',
         'device_id',
+        'device_model',
+        'seat_number',
         'session_id',
         'ip_address',
         'mobile',
+        'user_id',
+        'user_phone',
         'event',
+        'watch_duration',
+        'completed',
         'played_at',
         'is_synced'
     ];
@@ -26,6 +32,7 @@ class AdLog extends Model
     protected $casts = [
         'played_at' => 'datetime',
         'is_synced' => 'boolean',
-        'mobile' => 'boolean',
+        'completed' => 'boolean',
+        'watch_duration' => 'integer',
     ];
 }

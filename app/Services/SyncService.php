@@ -55,12 +55,22 @@ class SyncService
                         'creative_id' => $log->creative_id,
                         'content_id' => $log->content_id,
                         'content_type' => $log->content_type,
+                        'user_id' => $log->user_id,
+                        'mobile' => $log->user_phone ?: $log->mobile,
+                        'seat_number' => $log->seat_number,
+                        'watch_duration' => $log->watch_duration,
+                        'completed' => $log->completed,
                         'payload' => [
                             'content_id' => $log->content_id,
                             'content_type' => $log->content_type,
                             'session_id' => $log->session_id,
                             'ip_address' => $log->ip_address,
-                            'mobile' => $log->mobile,
+                            'mobile' => $log->user_phone ?: $log->mobile,
+                            'user_id' => $log->user_id,
+                            'seat_number' => $log->seat_number,
+                            'device_model' => $log->device_model,
+                            'watch_duration' => $log->watch_duration,
+                            'completed' => $log->completed,
                         ]
                     ];
                 })->toArray();

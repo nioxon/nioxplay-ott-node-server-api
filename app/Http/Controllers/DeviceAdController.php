@@ -43,13 +43,19 @@ class DeviceAdController extends Controller
                 'content_type' => $request->content_type ?? $request->input('payload.content_type') ?? null,
 
                 'device_id' => $request->device_id ?? config('app.device_id', 'BUS_001'),
+                'device_model' => $request->device_model ?? substr($request->header('User-Agent', 'Mobile Client'), 0, 100),
+                'seat_number' => $request->seat_number ?? $request->header('X-Seat-Number') ?? $request->input('payload.seat_number') ?? null,
 
-                // 🔥 IMPORTANT
-                'session_id' => $request->header('X-Session-Id') ?? $request->ip(),
+                // Passenger Identity & Telemetry
+                'session_id' => $request->header('X-Session-Id') ?? $request->session_id ?? $request->ip(),
                 'ip_address' => $request->ip(),
-                'mobile' => $request->mobile ?? null,
+                'mobile' => $request->boolean('is_mobile', true),
+                'user_id' => $request->user_id ?? $request->input('payload.user_id') ?? null,
+                'user_phone' => $request->user_phone ?? $request->mobile ?? $request->input('payload.mobile') ?? null,
 
                 'event' => $eventType,
+                'watch_duration' => (int) ($request->watch_duration ?? $request->duration ?? 0),
+                'completed' => (bool) ($request->completed ?? $request->input('payload.completed') ?? false),
 
                 'played_at' => $playedAt,
                 'is_synced' => false
