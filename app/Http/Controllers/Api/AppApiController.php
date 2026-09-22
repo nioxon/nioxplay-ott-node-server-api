@@ -2832,8 +2832,18 @@ class AppApiController extends Controller
 
     public function ads(Request $request)
     {
+        $placement = $request->input('placement', 'video_player');
+        $phone = $request->input('user_phone') ?: $request->input('mobile') ?: $request->input('phone');
+        $contentType = $request->input('content_type') ?: $request->input('ad_type');
+        $genre = $request->input('genre');
+        $currentTime = \Carbon\Carbon::now()->format('H:i');
+        $currentDay = strtolower(\Carbon\Carbon::now()->format('D'));
+
         // Find active video campaigns
-        $campaigns = \App\Models\Campaign::where('status', 'active')
+        $query = \App\Models\Campaign::where('status', 'active')
+            ->where(function($query) {
+                $query->whereNull('is_deleted')->orWhere('is_deleted', 0);
+            })
             ->where(function($query) {
                 $query->whereNull('start_date')
                       ->orWhereDate('start_date', '<=', now());
@@ -2841,53 +2851,184 @@ class AppApiController extends Controller
             ->where(function($query) {
                 $query->whereNull('end_date')
                       ->orWhereDate('end_date', '>=', now());
-            })
-            ->where('format', 'video')
+            });
+
+        // 1. Placement filter
+        if ($placement === 'hero_slider') {
+            $query->where(function($q) {
+                $q->whereJsonContains('placement_types', 'hero_slider')
+                  ->orWhere('placement_types', 'like', '%hero_slider%');
+            });
+        } elseif ($placement === 'poster') {
+            $query->where(function($q) {
+                $q->whereJsonContains('placement_types', 'poster')
+                  ->orWhere('placement_types', 'like', '%poster%');
+            });
+        } elseif ($placement === 'ticket') {
+            $query->where(function($q) {
+                $q->whereJsonContains('placement_types', 'ticket')
+                  ->orWhere('placement_types', 'like', '%ticket%');
+            });
+        } else { // default 'video_player'
+            $query->where('format', 'video')
+                ->where(function($q) {
+                    $q->whereNull('placement_types')
+                      ->orWhereJsonContains('placement_types', 'video_player')
+                      ->orWhere('placement_types', 'like', '%video_player%');
+                });
+        }
+
+        // 2. Dayparting hours
+        $query->where(function ($q) use ($currentTime) {
+            $q->whereNull('active_hours_start')
+              ->orWhereNull('active_hours_end')
+              ->orWhere(function ($sub) use ($currentTime) {
+                  $sub->where('active_hours_start', '<=', $currentTime)
+                      ->where('active_hours_end', '>=', $currentTime);
+              });
+        });
+
+        // 3. Active days of week
+        $query->where(function ($q) use ($currentDay) {
+            $q->whereNull('active_days')
+              ->orWhereJsonContains('active_days', $currentDay)
+              ->orWhere('active_days', 'like', "%{$currentDay}%");
+        });
+
+        // 4. Content Type targeting
+        if ($contentType && !in_array($contentType, ['all', 'video', 'banner'])) {
+            $query->where(function ($q) use ($contentType) {
+                $q->whereNull('target_content_types')
+                  ->orWhereJsonContains('target_content_types', $contentType)
+                  ->orWhere('target_content_types', 'like', "%{$contentType}%");
+            });
+        }
+
+        // Order by sponsorship & priority
+        $campaigns = $query->orderBy('is_sponsorship', 'desc')
+            ->orderBy('priority', 'desc')
             ->get();
 
-        $activeCreatives = [];
+        $eligible = [];
+
         foreach ($campaigns as $campaign) {
-            $creatives = $campaign->creatives()->where('type', 'video')->get();
-            foreach ($creatives as $creative) {
-                $activeCreatives[] = [
+            // Check User Mobile Frequency Cap
+            if ($phone && ($campaign->user_daily_frequency_cap ?? 5) > 0) {
+                $cap = (int)($campaign->user_daily_frequency_cap ?? 5);
+                $todayCount = \App\Models\AdLog::where('campaign_id', $campaign->id)
+                    ->where(function($q) use ($phone) {
+                        $clean = preg_replace('/[^0-9]/', '', (string)$phone);
+                        $last10 = substr($clean, -10);
+                        $q->where('user_phone', 'like', "%{$last10}%")
+                          ->orWhere('mobile', $phone)
+                          ->orWhere('user_phone', $clean);
+                    })
+                    ->whereDate('created_at', \Carbon\Carbon::today())
+                    ->count();
+
+                if ($todayCount >= $cap) {
+                    continue; // Skip because user reached daily impression cap
+                }
+            }
+
+            // Get valid creative
+            $creativeQuery = $campaign->creatives()
+                ->whereNotNull('file_url')
+                ->where('file_url', '!=', '')
+                ->where('file_url', 'not like', '%example.com%');
+
+            if ($placement === 'video_player') {
+                $creativeQuery->where('type', 'video');
+            }
+
+            $creative = $creativeQuery->first();
+            if ($creative) {
+                $eligible[] = [
                     'campaign' => $campaign,
                     'creative' => $creative
                 ];
             }
         }
 
-        if (count($activeCreatives) > 0) {
-            // Select a random active creative
-            $selected = $activeCreatives[array_rand($activeCreatives)];
-            $campaign = $selected['campaign'];
-            $creative = $selected['creative'];
-
-            // Build response matching frontend expectations
-            $playableUrl = app(\App\Services\MediaDownloadService::class)->getPlayableUrl($creative);
-            $response = array(
-                "id" => (string)$creative->id,
-                "video_url" => $playableUrl,
-                "title" => $campaign->name,
-                "description" => $campaign->description ?: '',
-                "click_url" => $creative->click_url ?: ($campaign->click_url ?: "https://nioxplayapp.test/myspace"),
-                "skip_time" => $campaign->skippable ? ($campaign->skip_duration ?: 5) : 10
-            );
-        } else {
-            // Serve a beautiful, premium NioxPlay fallback promotional video
-            $response = array(
-                "id" => "1",
-                "video_url" => "https://vjs.zencdn.net/v/oceans.mp4",
-                "title" => "NioxPlay Premium Upgrade",
-                "description" => "Experience thousands of movies and shows in breathtaking 4K UHD. Join NioxPlay Premium today to skip all advertisements!",
-                "click_url" => "https://nioxplayapp.test/myspace",
-                "skip_time" => 5
-            );
+        if (count($eligible) === 0) {
+            return Response::json([
+                'Niox_Play_App' => [],
+                'status_code' => 200
+            ]);
         }
 
-        return Response::json(array(            
+        $mediaService = app(\App\Services\MediaDownloadService::class);
+
+        // For hero_slider or poster, return all matching items
+        if ($placement === 'hero_slider' || $placement === 'poster' || $placement === 'ticket') {
+            $items = [];
+            foreach ($eligible as $match) {
+                $camp = $match['campaign'];
+                $creat = $match['creative'];
+                $fileUrl = $mediaService->getPlayableUrl($creat) ?: (function_exists('cdn_media_url') ? cdn_media_url($creat->file_url) : $creat->file_url);
+                $items[] = [
+                    'id' => (string)$creat->id,
+                    'campaign_id' => (string)$camp->id,
+                    'creative_id' => (string)$creat->id,
+                    'title' => $camp->name,
+                    'description' => $camp->description ?: '',
+                    'sponsor_tag' => $camp->sponsor_tag ?: ($camp->is_sponsorship ? 'Sponsored' : 'Featured'),
+                    'is_sponsorship' => (bool)$camp->is_sponsorship,
+                    'cta_text' => $camp->cta_text ?: 'Learn More',
+                    'click_url' => $camp->click_url ?: ($creat->click_url ?: ''),
+                    'image_url' => $fileUrl,
+                    'file_url' => $fileUrl,
+                    'video_url' => $creat->type === 'video' ? $fileUrl : null,
+                ];
+            }
+            return Response::json([
+                'Niox_Play_App' => $items,
+                'status_code' => 200
+            ]);
+        }
+
+        // For video_player: Multi-Ad Pod (up to 2 ads like YouTube)
+        $topCamp = $eligible[0]['campaign'];
+        $maxPodAds = min(2, (int)($topCamp->max_pod_ads ?: 1));
+        // If 2 ads requested and available, pick top 2
+        $podCount = min($maxPodAds, count($eligible));
+        $selectedMatches = array_slice($eligible, 0, $podCount);
+
+        $podAds = [];
+        for ($i = 0; $i < count($selectedMatches); $i++) {
+            $c = $selectedMatches[$i]['campaign'];
+            $cr = $selectedMatches[$i]['creative'];
+            $fileUrl = $mediaService->getPlayableUrl($cr) ?: (function_exists('cdn_media_url') ? cdn_media_url($cr->file_url) : $cr->file_url);
+            $clickUrl = $c->click_url ?: ($cr->click_url ?: '');
+
+            $podAds[] = [
+                'id' => (string)$cr->id,
+                'campaign_id' => (string)$c->id,
+                'creative_id' => (string)$cr->id,
+                'ad_index' => $i + 1,
+                'total_ads' => count($selectedMatches),
+                'video_url' => $fileUrl,
+                'title' => $c->name,
+                'description' => $c->description ?: '',
+                'sponsor_tag' => $c->sponsor_tag ?: ($c->is_sponsorship ? 'Sponsored' : 'Ad'),
+                'is_sponsorship' => (bool)$c->is_sponsorship,
+                'cta_text' => $c->cta_text ?: 'Learn More',
+                'click_url' => $clickUrl,
+                'skip_time' => $c->skippable ? ($c->skip_duration ?: 5) : 0,
+            ];
+        }
+
+        $firstAd = $podAds[0];
+        $response = array_merge($firstAd, [
+            'is_pod' => count($podAds) > 1,
+            'total_ads' => count($podAds),
+            'ads' => $podAds,
+        ]);
+
+        return Response::json([
             'Niox_Play_App' => $response,
             'status_code' => 200
-        ));
+        ]);
     }
 
     /**

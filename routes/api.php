@@ -57,6 +57,7 @@ Route::prefix('v1')->group(function () {
         Route::post('/sync-logs', [DeviceSyncController::class, 'syncLogs']);
         Route::post('/impression', [DeviceAdController::class, 'impression']);
         Route::post('/click', [DeviceAdController::class, 'click']);
+        Route::post('/track', [DeviceAdController::class, 'track']);
         Route::get('/play-ad/{id}', [DeviceAdController::class, 'play']);
 
         // 💡 TIP: SyncService.php & HeartbeatService.php make calls to these missing endpoints:
@@ -75,9 +76,10 @@ Route::prefix('v1')->group(function () {
     // =========================================================================
     Route::post('login', [AppApiController::class, 'postSignup']);
     Route::post('forgot_password', [AppApiController::class, 'forgot_password']);
-    Route::post('ads', [AppApiController::class, 'ads']);
+    Route::match(['get', 'post'], 'ads', [AppApiController::class, 'ads']);
     Route::post('ad_impression', [DeviceAdController::class, 'impression']);
     Route::post('ad_click', [DeviceAdController::class, 'click']);
+    Route::post('ad_track', [DeviceAdController::class, 'track']);
    
     // =========================================================================
     // CONTENT CATALOG (MOVIES, SHOWS, MASALA)
