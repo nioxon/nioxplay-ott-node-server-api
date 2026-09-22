@@ -115,7 +115,7 @@ class AppApiController extends Controller
         $app_update_link='';
         $app_update_cancel_option=0;
         
-        $web_settings = Settings::findOrFail('1');
+        $web_settings = Settings::find('1') ?: new Settings();
 
         $menu_shows=$web_settings->menu_shows?"true":"false";
         $menu_movies=$web_settings->menu_movies?"true":"false";
@@ -124,7 +124,37 @@ class AppApiController extends Controller
 
         $app_package_name=env('BUYER_APP_PACKAGE_NAME')?env('BUYER_APP_PACKAGE_NAME'):"";
 
-        $response[] = array('app_package_name'=>$app_package_name,'app_name' => $app_name,'app_logo' => $app_logo,'app_version' => $app_version,'app_company' => $app_company,'app_email' => $app_email,'app_website' => $app_website,'app_contact' => $app_contact,'app_about' => $app_about,'app_privacy' => $app_privacy,'app_terms'=>$app_terms,'ads_list'=>[],'app_update_hide_show' => $app_update_hide_show,'app_update_version_code' => $app_update_version_code,'app_update_desc' => $app_update_desc,'app_update_link' => $app_update_link,'app_update_cancel_option' => $app_update_cancel_option,'menu_shows'=>$menu_shows,'menu_movies'=>$menu_movies,'menu_sports'=>$menu_sports,'menu_livetv'=>$menu_livetv,'ad_on_off'=>'off','ad_url'=>'','success'=>'1');
+        $globalAdConfigRow = DB::table('ad_settings')->where('key', 'global_ad_config')->value('value');
+        $globalAdConfig = $globalAdConfigRow ? json_decode($globalAdConfigRow, true) : null;
+        $ad_on_off = DB::table('ad_settings')->where('key', 'ad_on_off')->value('value') ?: ($globalAdConfig['ads_global_enabled'] ?? true ? 'on' : 'off');
+
+        $response[] = array(
+            'app_package_name'=>$app_package_name,
+            'app_name' => $app_name,
+            'app_logo' => $app_logo,
+            'app_version' => $app_version,
+            'app_company' => $app_company,
+            'app_email' => $app_email,
+            'app_website' => $app_website,
+            'app_contact' => $app_contact,
+            'app_about' => $app_about,
+            'app_privacy' => $app_privacy,
+            'app_terms'=>$app_terms,
+            'ads_list'=>[],
+            'app_update_hide_show' => $app_update_hide_show,
+            'app_update_version_code' => $app_update_version_code,
+            'app_update_desc' => $app_update_desc,
+            'app_update_link' => $app_update_link,
+            'app_update_cancel_option' => $app_update_cancel_option,
+            'menu_shows'=>$menu_shows,
+            'menu_movies'=>$menu_movies,
+            'menu_sports'=>$menu_sports,
+            'menu_livetv'=>$menu_livetv,
+            'ad_on_off'=>$ad_on_off,
+            'ad_url'=>'',
+            'global_ad_config'=>$globalAdConfig,
+            'success'=>'1'
+        );
 
         return Response::json(array(            
             'Niox_Play_App' => $response,
@@ -2839,6 +2869,34 @@ class AppApiController extends Controller
         $currentTime = \Carbon\Carbon::now()->format('H:i');
         $currentDay = strtolower(\Carbon\Carbon::now()->format('D'));
 
+        // Check Global Ads On/Off & Placement filters
+        $globalAdConfigRow = DB::table('ad_settings')->where('key', 'global_ad_config')->value('value');
+        $globalAdConfig = $globalAdConfigRow ? json_decode($globalAdConfigRow, true) : null;
+        $adOnOffSetting = DB::table('ad_settings')->where('key', 'ad_on_off')->value('value') ?: 'on';
+
+        if ($adOnOffSetting === 'off' || ($globalAdConfig && empty($globalAdConfig['ads_global_enabled']))) {
+            return Response::json([
+                'Niox_Play_App' => ($placement === 'hero_slider' || $placement === 'poster' || $placement === 'ticket') ? [] : null,
+                'status_code' => 200,
+                'message' => 'Ads are globally disabled'
+            ]);
+        }
+
+        if ($globalAdConfig) {
+            if ($placement === 'video_player' && empty($globalAdConfig['placement_video_player'])) {
+                return Response::json(['Niox_Play_App' => null, 'status_code' => 200]);
+            }
+            if ($placement === 'hero_slider' && empty($globalAdConfig['placement_hero_slider'])) {
+                return Response::json(['Niox_Play_App' => [], 'status_code' => 200]);
+            }
+            if (($placement === 'poster' || $placement === 'post_feed') && empty($globalAdConfig['placement_post_feed'])) {
+                return Response::json(['Niox_Play_App' => [], 'status_code' => 200]);
+            }
+            if ($placement === 'ticket' && empty($globalAdConfig['placement_ticket'])) {
+                return Response::json(['Niox_Play_App' => [], 'status_code' => 200]);
+            }
+        }
+
         // Find active video campaigns
         $query = \App\Models\Campaign::where('status', 'active')
             ->where(function($query) {
@@ -2987,12 +3045,19 @@ class AppApiController extends Controller
             ]);
         }
 
-        // For video_player: Multi-Ad Pod (up to 2 ads like YouTube)
+        // For video_player: Multi-Ad Pod (configured via global ad settings)
+        $configuredMaxPod = isset($globalAdConfig['max_pod_ads']) ? (int)$globalAdConfig['max_pod_ads'] : 2;
         $topCamp = $eligible[0]['campaign'];
-        $maxPodAds = min(2, (int)($topCamp->max_pod_ads ?: 1));
-        // If 2 ads requested and available, pick top 2
+        $maxPodAds = min(max(1, $configuredMaxPod), (int)($topCamp->max_pod_ads ?: 2));
         $podCount = min($maxPodAds, count($eligible));
         $selectedMatches = array_slice($eligible, 0, $podCount);
+
+        $defaultSkipSeconds = (int)($globalAdConfig['skip_countdown_seconds'] ?? 5);
+        $defaultCta = $globalAdConfig['cta_default_text'] ?? 'Learn More';
+        $rewardCoins = (int)($globalAdConfig['ad_watch_reward_coins'] ?? 10);
+        $cooldownSec = (int)($globalAdConfig['ad_cooldown_buffer_sec'] ?? 120);
+        $movieInterval = (int)($globalAdConfig['midroll_interval_movie_sec'] ?? 180);
+        $masalaInterval = (int)($globalAdConfig['midroll_interval_masala_sec'] ?? 60);
 
         $podAds = [];
         for ($i = 0; $i < count($selectedMatches); $i++) {
@@ -3012,9 +3077,9 @@ class AppApiController extends Controller
                 'description' => $c->description ?: '',
                 'sponsor_tag' => $c->sponsor_tag ?: ($c->is_sponsorship ? 'Sponsored' : 'Ad'),
                 'is_sponsorship' => (bool)$c->is_sponsorship,
-                'cta_text' => $c->cta_text ?: 'Learn More',
+                'cta_text' => $c->cta_text ?: $defaultCta,
                 'click_url' => $clickUrl,
-                'skip_time' => $c->skippable ? ($c->skip_duration ?: 5) : 0,
+                'skip_time' => $c->skippable ? ($c->skip_duration ?: $defaultSkipSeconds) : 0,
             ];
         }
 
@@ -3023,6 +3088,10 @@ class AppApiController extends Controller
             'is_pod' => count($podAds) > 1,
             'total_ads' => count($podAds),
             'ads' => $podAds,
+            'midroll_interval_sec' => ($contentType === 'masala' || $contentType === 'short') ? $masalaInterval : $movieInterval,
+            'cooldown_buffer_sec' => $cooldownSec,
+            'reward_coins' => $rewardCoins,
+            'global_config' => $globalAdConfig,
         ]);
 
         return Response::json([

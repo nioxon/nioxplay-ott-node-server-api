@@ -234,6 +234,29 @@ class SyncService
                 \Log::info('[SyncService] Successfully synced ' . count($contents) . ' creator content items.');
             }
 
+            // 🔥 Save Global Ads Configuration if supplied from Master Cloud Server
+            $adSettings = $data['ad_settings'] ?? $responseData['ad_settings'] ?? null;
+            if (!empty($adSettings) && (is_array($adSettings) || is_object($adSettings))) {
+                $adSettingsArray = (array)$adSettings;
+                \Illuminate\Support\Facades\DB::table('ad_settings')->updateOrInsert(
+                    ['key' => 'global_ad_config'],
+                    ['value' => json_encode($adSettingsArray), 'updated_at' => now(), 'created_at' => now()]
+                );
+                $isGlobalEnabled = !empty($adSettingsArray['ads_global_enabled']);
+                \Illuminate\Support\Facades\DB::table('ad_settings')->updateOrInsert(
+                    ['key' => 'ad_on_off'],
+                    ['value' => $isGlobalEnabled ? 'on' : 'off', 'updated_at' => now(), 'created_at' => now()]
+                );
+                foreach ($adSettingsArray as $k => $v) {
+                    $val = is_bool($v) ? ($v ? '1' : '0') : (is_array($v) ? json_encode($v) : (string)$v);
+                    \Illuminate\Support\Facades\DB::table('ad_settings')->updateOrInsert(
+                        ['key' => $k],
+                        ['value' => $val, 'updated_at' => now(), 'created_at' => now()]
+                    );
+                }
+                \Log::info('[SyncService] Successfully synced global ad settings into edge node.');
+            }
+
             // 🔥 Save last sync
             try {
                 // 🛡️ Use standard key-value parameters instead of an array.
