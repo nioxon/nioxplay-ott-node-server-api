@@ -2863,12 +2863,13 @@ class AppApiController extends Controller
             $creative = $selected['creative'];
 
             // Build response matching frontend expectations
+            $playableUrl = app(\App\Services\MediaDownloadService::class)->getPlayableUrl($creative);
             $response = array(
                 "id" => (string)$creative->id,
-                "video_url" => $creative->file_url,
+                "video_url" => $playableUrl,
                 "title" => $campaign->name,
                 "description" => $campaign->description ?: '',
-                "click_url" => "https://nioxplayapp.test/myspace", // Fallback click url
+                "click_url" => $creative->click_url ?: ($campaign->click_url ?: "https://nioxplayapp.test/myspace"),
                 "skip_time" => $campaign->skippable ? ($campaign->skip_duration ?: 5) : 10
             );
         } else {
