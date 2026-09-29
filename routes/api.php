@@ -134,6 +134,12 @@ Route::prefix('v1')->group(function () {
     Route::post('short_movies', [AppApiController::class, 'shortMovies']);
 
     // =========================================================================
+    // 🎬 CONTENT STREAM & VIEW TELEMETRY
+    // =========================================================================
+    Route::match(['get', 'post'], 'content/view', [AppApiController::class, 'contentView']);
+    Route::match(['get', 'post'], 'content_view', [AppApiController::class, 'contentView']);
+
+    // =========================================================================
     // PROTECTED ROUTES (Require Authentication)
     // =========================================================================
     Route::middleware('auth:sanctum')->group(function () {

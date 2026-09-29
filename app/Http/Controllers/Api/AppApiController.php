@@ -3183,4 +3183,71 @@ class AppApiController extends Controller
         $request->merge(['type' => 'short_movie']);
         return $this->creatorContent($request);
     }
+
+    /**
+     * 🎬 Record content view and watch time telemetry on bus edge node
+     */
+    public function contentView(Request $request)
+    {
+        try {
+            $contentId = $request->input('content_id') ?? $request->input('id');
+            $type = strtolower($request->input('type') ?? $request->input('content_type') ?? 'movie');
+            $slug = $request->input('slug') ?? $request->input('video_slug');
+            $watchSeconds = (int)($request->input('watch_seconds') ?? $request->input('duration') ?? 1);
+
+            // Increment views on Movies
+            if ($type === 'movie') {
+                $query = \App\Models\Movies::query();
+                if ($contentId && is_numeric($contentId)) {
+                    $query->where('id', $contentId);
+                } elseif ($slug) {
+                    $query->where('video_slug', $slug);
+                }
+                $movie = $query->first();
+                if ($movie && $watchSeconds <= 10) {
+                    $movie->increment('views');
+                }
+            } 
+            // Increment views on Episodes
+            elseif ($type === 'episode' || $type === 'show') {
+                $query = \App\Models\Episodes::query();
+                if ($contentId && is_numeric($contentId)) {
+                    $query->where('id', $contentId);
+                } elseif ($slug) {
+                    $query->where('video_slug', $slug);
+                }
+                $ep = $query->first();
+                if ($ep && $watchSeconds <= 10) {
+                    $ep->increment('views');
+                }
+            }
+            // Increment views on Creator Contents if present
+            elseif ($type === 'masala' || $type === 'creator') {
+                if (\Illuminate\Support\Facades\Schema::hasTable('creator_contents')) {
+                    $query = \App\Models\CreatorContent::query();
+                    if ($contentId && is_numeric($contentId)) {
+                        $query->where('id', $contentId);
+                    }
+                    $cnt = $query->first();
+                    if ($cnt && $watchSeconds <= 10) {
+                        $cnt->increment('views');
+                    }
+                }
+            }
+
+            return Response::json([
+                'status' => true,
+                'success' => true,
+                'message' => 'Content view recorded successfully'
+            ], 200);
+
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning('Error recording content view in node server: ' . $e->getMessage());
+            return Response::json([
+                'status' => true,
+                'success' => true,
+                'message' => 'Processed'
+            ], 200);
+        }
+    }
 }
