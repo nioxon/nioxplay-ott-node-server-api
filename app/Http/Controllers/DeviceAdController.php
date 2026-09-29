@@ -85,10 +85,32 @@ class DeviceAdController extends Controller
     {
         $creative = Creative::findOrFail($id);
         
+        $filePath = null;
         if ($creative->local_path && Storage::disk('local')->exists($creative->local_path)) {
-            return response()->file(Storage::disk('local')->path($creative->local_path));
+            $filePath = Storage::disk('local')->path($creative->local_path);
+        } elseif ($creative->local_path && file_exists('/opt/nioxon/media/' . ltrim($creative->local_path, '/'))) {
+            $filePath = '/opt/nioxon/media/' . ltrim($creative->local_path, '/');
+        } elseif (file_exists('/opt/nioxon/media/hls/ads/' . basename($creative->local_path ?: ('ad_' . $creative->id . '.mp4')))) {
+            $filePath = '/opt/nioxon/media/hls/ads/' . basename($creative->local_path ?: ('ad_' . $creative->id . '.mp4'));
+        }
+
+        if ($filePath && file_exists($filePath)) {
+            $mime = (function_exists('mime_content_type') ? @mime_content_type($filePath) : null) ?: 'video/mp4';
+            return response()->file($filePath, [
+                'Access-Control-Allow-Origin' => '*',
+                'Access-Control-Allow-Methods' => 'GET, HEAD, OPTIONS',
+                'Access-Control-Allow-Headers' => 'Range, Origin, Content-Type, Accept',
+                'Access-Control-Expose-Headers' => 'Content-Length, Content-Range, Accept-Ranges',
+                'Accept-Ranges' => 'bytes',
+                'Content-Type' => $mime,
+            ]);
         }
         
+        // Failsafe: If file is not yet cached on bus SSD, redirect to Cloud CDN to avoid breaking playback
+        if (!empty($creative->file_url)) {
+            return redirect()->away($creative->file_url);
+        }
+
         abort(404);
     }
 }

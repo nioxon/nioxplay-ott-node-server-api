@@ -46,20 +46,37 @@ class MediaDownloadService
 
             \Log::info("[MediaDownloadService] Starting download for Creative ID: {$creative->id} from {$creative->file_url}");
 
-            // 🛡️ Added withoutVerifying() to prevent cURL SSL Error 60 on local .test domains
-            $response = Http::withoutVerifying()->timeout(60)->get($creative->file_url);
-
-            if (!$response->successful()) {
-                \Log::error("[MediaDownloadService] Download failed for Creative ID: {$creative->id}. HTTP Status: " . $response->status());
-                return false;
-            }
-
             $cleanUrl = strtok($creative->file_url, '?');
             $extension = pathinfo($cleanUrl, PATHINFO_EXTENSION);
             $filename = 'ad_' . $creative->id . ($extension ? '.' . $extension : '.mp4');
             $path = 'ads/' . $filename;
 
-            Storage::disk('local')->put($path, $response->body());
+            $disk = Storage::disk('local');
+            $fullDir = $disk->path('ads');
+            if (!file_exists($fullDir)) {
+                @mkdir($fullDir, 0755, true);
+            }
+            $targetPath = $disk->path($path);
+
+            // Stream directly to local file using Guzzle sink to prevent PHP memory exhaustion
+            $response = Http::withoutVerifying()
+                ->timeout(300)
+                ->withOptions(['sink' => $targetPath])
+                ->get($creative->file_url);
+
+            if (!$response->successful() || !file_exists($targetPath) || filesize($targetPath) === 0) {
+                if (file_exists($targetPath)) {
+                    @unlink($targetPath);
+                }
+                \Log::error("[MediaDownloadService] Download failed for Creative ID: {$creative->id}. HTTP Status: " . $response->status());
+                return false;
+            }
+
+            // Also mirror to /opt/nioxon/media/hls/ads if in-bus local CDN directory exists
+            $busCdnDir = '/opt/nioxon/media/hls/ads';
+            if (is_dir($busCdnDir) && is_writable($busCdnDir)) {
+                @copy($targetPath, $busCdnDir . '/' . $filename);
+            }
 
             $creative->update([
                 'local_path' => $path,
@@ -67,7 +84,7 @@ class MediaDownloadService
                 'downloaded_at' => now()
             ]);
 
-            \Log::info("[MediaDownloadService] Successfully downloaded and saved Creative ID: {$creative->id} to {$path}");
+            \Log::info("[MediaDownloadService] Successfully downloaded and saved Creative ID: {$creative->id} to {$path} (" . round(filesize($targetPath) / 1024 / 1024, 2) . " MB)");
             return true;
 
         } catch (\Exception $e) {

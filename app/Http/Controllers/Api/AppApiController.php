@@ -2962,9 +2962,11 @@ class AppApiController extends Controller
             });
         }
 
-        // Order by sponsorship & priority
+        // Order by sponsorship & priority, then newest updated
         $campaigns = $query->orderBy('is_sponsorship', 'desc')
             ->orderBy('priority', 'desc')
+            ->orderBy('updated_at', 'desc')
+            ->orderBy('id', 'desc')
             ->get();
 
         $eligible = [];
@@ -2989,11 +2991,13 @@ class AppApiController extends Controller
                 }
             }
 
-            // Get valid creative
+            // Get valid creative (prioritize downloaded files for instant offline zero-buffering playback)
             $creativeQuery = $campaign->creatives()
                 ->whereNotNull('file_url')
                 ->where('file_url', '!=', '')
-                ->where('file_url', 'not like', '%example.com%');
+                ->where('file_url', 'not like', '%example.com%')
+                ->where('file_url', 'not like', '%e2e-ad.mp4%')
+                ->orderBy('is_downloaded', 'desc');
 
             if ($placement === 'video_player') {
                 $creativeQuery->where('type', 'video');
