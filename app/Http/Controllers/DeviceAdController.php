@@ -42,6 +42,23 @@ class DeviceAdController extends Controller
                 ? ($request->played_at ?? now()) 
                 : ($request->clicked_at ?? now());
 
+            // 🚌 Strict Bus Local Server vs Web Online classification
+            $host = strtolower($request->header('Host') ?? '');
+            $isLocalHost = str_contains($host, '192.168.') 
+                || str_contains($host, 'nioxplay.local') 
+                || str_contains($host, '10.42.') 
+                || str_contains($host, '172.') 
+                || str_contains($host, ':3000') 
+                || str_contains($host, ':8000') 
+                || str_contains($host, ':8080');
+
+            $isLocalClient = ($request->boolean('is_local_bus') === true && $request->input('network_type') === 'bus_local');
+            $isBusHardware = config('app.is_bus_edge', true) || env('IS_BUS_SERVER', true) || $isLocalHost;
+
+            $isBusTransit = ($isLocalClient || $isBusHardware) && ($request->filled('bus_id') || config('app.bus_id'));
+            $busId = $isBusTransit ? ($request->bus_id ?? $request->input('payload.bus_id') ?? config('app.bus_id') ?? null) : null;
+            $seatNumber = $isBusTransit ? ($request->seat_number ?? $request->header('X-Seat-Number') ?? $request->input('payload.seat_number') ?? null) : null;
+
             AdLog::create([
                 'campaign_id' => $campaignId,
                 'creative_id' => $creativeId,
@@ -53,10 +70,10 @@ class DeviceAdController extends Controller
                 'pod_index' => (int)($request->pod_index ?? $request->ad_index ?? $request->input('payload.pod_index') ?? 1),
                 'total_pod_ads' => (int)($request->total_pod_ads ?? $request->total_ads ?? $request->input('payload.total_pod_ads') ?? 1),
 
-                'device_id' => $request->device_id ?? config('app.device_id', 'BUS_001'),
-                'device_model' => $request->device_model ?? substr($request->header('User-Agent', 'Mobile Client'), 0, 100),
-                'bus_id' => $request->bus_id ?? $request->input('payload.bus_id') ?? null,
-                'seat_number' => $request->seat_number ?? $request->header('X-Seat-Number') ?? $request->input('payload.seat_number') ?? null,
+                'device_id' => $request->device_id ?? config('app.device_id', $isBusTransit ? 'BUS_001' : 'WEB_CLOUD'),
+                'device_model' => $request->device_model ?? substr($request->header('User-Agent', $isBusTransit ? 'Mobile Client' : 'Web Client'), 0, 100),
+                'bus_id' => $busId,
+                'seat_number' => $seatNumber,
 
                 // Passenger Identity & Telemetry
                 'session_id' => $request->header('X-Session-Id') ?? $request->session_id ?? $request->ip(),
