@@ -47,14 +47,19 @@ class SyncService
                 
                 $batchUuid = \Illuminate\Support\Str::uuid()->toString();
                 $logsPayload = $unsyncedLogs->map(function ($log) {
+                    $campaign = Campaign::find($log->campaign_id);
                     return [
                         'event_uuid' => \Illuminate\Support\Str::uuid()->toString(),
                         'event_type' => $log->event,
                         'occurred_at' => $log->played_at ? $log->played_at->toIso8601String() : now()->toIso8601String(),
                         'campaign_id' => $log->campaign_id,
+                        'campaign_name' => $campaign ? $campaign->name : null,
+                        'title' => $campaign ? $campaign->name : null,
                         'creative_id' => $log->creative_id,
                         'content_id' => $log->content_id,
                         'content_type' => $log->content_type,
+                        'content_title' => $log->content_title,
+                        'bus_id' => $log->bus_id,
                         'user_id' => $log->user_id,
                         'mobile' => $log->user_phone ?: $log->mobile,
                         'seat_number' => $log->seat_number,
