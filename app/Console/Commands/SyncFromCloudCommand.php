@@ -3,31 +3,21 @@
 namespace App\Console\Commands;
 
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 
 class SyncFromCloudCommand extends Command
 {
-    /**
-     * The name and signature of the console command.
-     *
-     * @var string
-     */
     protected $signature = 'ott:sync-cloud {--force : Force sync even if errors occur}';
+    protected $description = 'Synchronize content catalog database and media assets (including CDN & HLS chunks) from cloud server to local server.';
 
-    /**
-     * The console command description.
-     *
-     * @var string
-     */
-    protected $description = 'Synchronize content catalog database and media assets from cloud server to local server.';
+    protected array $visitedDownloads = [];
 
-    /**
-     * Execute the console command.
-     */
-    public function handle()
+    public function handle(): int
     {
         $serverUrl = config('services.cloud_sync.server_url');
         $token = config('services.cloud_sync.token');
@@ -38,13 +28,11 @@ class SyncFromCloudCommand extends Command
             return Command::FAILURE;
         }
 
-        $this->info("====================================================");
-        $this->info("Starting OTT Cloud-to-Local Catalog Sync...");
-        $this->info("Cloud Endpoint: " . $serverUrl);
-        $this->info("====================================================");
+        $this->info('====================================================');
+        $this->info('Starting OTT Cloud-to-Local Catalog Sync...');
+        $this->info('Cloud Endpoint: ' . $serverUrl);
+        $this->info('====================================================');
 
-        // 1. Fetch JSON data export from cloud
-        $this->comment("Fetching catalog database rows from Cloud server...");
         try {
             $response = Http::withoutVerifying()
                 ->withToken($token)
@@ -52,51 +40,62 @@ class SyncFromCloudCommand extends Command
                 ->get(rtrim($serverUrl, '/') . '/api/v1/sync/cloud-data');
 
             if (!$response->successful()) {
-                $this->error("Failed to connect to cloud server. HTTP Status: " . $response->status());
-                $this->error($response->body());
+                $this->error('Failed to connect to cloud server. HTTP Status: ' . $response->status());
                 return Command::FAILURE;
             }
 
             $payload = $response->json();
             if (empty($payload['status']) || empty($payload['data'])) {
-                $this->error("Invalid payload format received from cloud server.");
+                $this->error('Invalid payload format received from cloud server.');
                 return Command::FAILURE;
             }
 
             $data = $payload['data'];
-        } catch (\Exception $e) {
-            $this->error("HTTP request error: " . $e->getMessage());
+        } catch (\Throwable $e) {
+            $this->error('HTTP request error: ' . $e->getMessage());
             return Command::FAILURE;
         }
 
-        $this->info("Successfully fetched data payload! Mirroring database tables...");
+        $this->info('Fetched cloud catalog payload. Updating local database tables...');
 
-        // 2. Clear and update database tables in a transaction
+        $isMysql = DB::getDriverName() === 'mysql';
         try {
+            if ($isMysql) {
+                DB::statement('SET FOREIGN_KEY_CHECKS=0');
+            }
+
             DB::transaction(function () use ($data) {
                 foreach ($data as $table => $rows) {
-                    $this->comment("Updating table: {$table} (" . count($rows) . " rows)...");
-                    DB::table($table)->truncate();
-                    foreach ($rows as $row) {
-                        DB::table($table)->insert((array) $row);
+                    if (!Schema::hasTable($table)) {
+                        continue;
+                    }
+                    $this->comment("Updating table: {$table} (" . count($rows) . ' rows)...');
+                    DB::table($table)->delete();
+                    $chunks = array_chunk(array_map(fn ($r) => (array) $r, $rows), 200);
+                    foreach ($chunks as $chunk) {
+                        DB::table($table)->insert($chunk);
                     }
                 }
             });
-        } catch (\Exception $e) {
-            $this->error("Database write error during synchronization: " . $e->getMessage());
+        } catch (\Throwable $e) {
+            $this->error('Database write error during synchronization: ' . $e->getMessage());
             if (!$this->option('force')) {
                 return Command::FAILURE;
             }
+        } finally {
+            if ($isMysql) {
+                DB::statement('SET FOREIGN_KEY_CHECKS=1');
+            }
         }
 
-        $this->info("Database sync complete. Clearing platform settings caches...");
-        \Illuminate\Support\Facades\Cache::forget('web_settings');
-        \Illuminate\Support\Facades\Cache::forget('web_settings_storage');
+        Cache::forget('web_settings');
+        Cache::forget('web_settings_storage');
+        if (function_exists('clear_api_cache')) {
+            clear_api_cache();
+        }
 
-        // 3. Temporarily load B2 S3 credentials to fetch files directly from the private bucket
-        $settings = DB::table('settings')->first();
-        if ($settings && $settings->storage_disk === 's3' && !empty($settings->aws_access_key_id)) {
-            $this->comment("Configuring transient S3/B2 client for secure downloads...");
+        $settings = Schema::hasTable('settings') ? DB::table('settings')->first() : null;
+        if ($settings && ($settings->storage_disk ?? '') === 's3' && !empty($settings->aws_access_key_id)) {
             config([
                 'filesystems.disks.s3.key' => $settings->aws_access_key_id,
                 'filesystems.disks.s3.secret' => $settings->aws_secret_access_key,
@@ -107,243 +106,289 @@ class SyncFromCloudCommand extends Command
             ]);
         }
 
-        // 4. Collect and download referenced media assets
-        $this->comment("Scanning database tables to extract media URLs...");
         $mediaUrls = $this->collectMediaUrls();
-
         if (empty($mediaUrls)) {
-            $this->info("No media files found to sync.");
+            $this->info('No media files found to sync.');
             return Command::SUCCESS;
         }
 
-        $this->info("Found " . count($mediaUrls) . " unique media files. Downloading assets to local disk...");
+        $this->info('Found ' . count($mediaUrls) . ' unique media references. Streaming assets to disk...');
 
         $bar = $this->output->createProgressBar(count($mediaUrls));
         $bar->start();
-
         foreach ($mediaUrls as $url) {
-            $this->downloadFile($url, $settings);
+            $this->downloadFile((string) $url, $settings);
             $bar->advance();
         }
-
         $bar->finish();
-        $this->newLine(2);
-        $this->info("====================================================");
-        $this->info("OTT Catalog Sync Completed Successfully!");
-        $this->info("====================================================");
 
+        if (function_exists('clear_api_cache')) {
+            clear_api_cache();
+        }
+
+        $this->newLine(2);
+        $this->info('OTT Catalog & Media Sync Completed Successfully!');
         return Command::SUCCESS;
     }
 
-    /**
-     * Collect all media URLs from catalog tables.
-     */
-    protected function collectMediaUrls()
+    protected function collectMediaUrls(): array
     {
         $urls = [];
 
-        // Movies media
-        $movies = DB::table('movie_videos')->get();
-        foreach ($movies as $movie) {
-            $fields = [
-                'video_image_thumb', 'video_image', 'trailer_url', 'video_url',
-                'video_url_480', 'video_url_720', 'video_url_1080', 'download_url',
-                'subtitle_url1', 'subtitle_url2', 'subtitle_url3'
-            ];
-            foreach ($fields as $field) {
-                if (!empty($movie->$field)) {
-                    $urls[] = $movie->$field;
+        if (Schema::hasTable('movie_videos')) {
+            foreach (DB::table('movie_videos')->get() as $movie) {
+                foreach (['video_image_thumb', 'video_image', 'trailer_url', 'video_url', 'video_url_480', 'video_url_720', 'video_url_1080', 'download_url', 'subtitle_url1', 'subtitle_url2', 'subtitle_url3'] as $field) {
+                    if (!empty($movie->$field)) $urls[] = $movie->$field;
                 }
             }
         }
 
-        // Episodes media
-        $episodes = DB::table('episodes')->get();
-        foreach ($episodes as $episode) {
-            $fields = [
-                'video_image', 'video_url', 'video_url_480', 'video_url_720', 'video_url_1080',
-                'download_url', 'subtitle_url1', 'subtitle_url2', 'subtitle_url3'
-            ];
-            foreach ($fields as $field) {
-                if (!empty($episode->$field)) {
-                    $urls[] = $episode->$field;
+        if (Schema::hasTable('episodes')) {
+            foreach (DB::table('episodes')->get() as $episode) {
+                foreach (['video_image', 'video_url', 'video_url_480', 'video_url_720', 'video_url_1080', 'download_url', 'subtitle_url1', 'subtitle_url2', 'subtitle_url3'] as $field) {
+                    if (!empty($episode->$field)) $urls[] = $episode->$field;
                 }
             }
         }
 
-        // Series poster
-        $series = DB::table('series')->get();
-        foreach ($series as $s) {
-            if (!empty($s->series_poster)) {
-                $urls[] = $s->series_poster;
+        if (Schema::hasTable('series')) {
+            foreach (DB::table('series')->get() as $s) {
+                if (!empty($s->series_poster)) $urls[] = $s->series_poster;
             }
         }
 
-        // Season poster
-        $seasons = DB::table('season')->get();
-        foreach ($seasons as $season) {
-            if (!empty($season->season_poster)) {
-                $urls[] = $season->season_poster;
-            }
-            if (!empty($season->trailer_url)) {
-                $urls[] = $season->trailer_url;
+        if (Schema::hasTable('season')) {
+            foreach (DB::table('season')->get() as $season) {
+                if (!empty($season->season_poster)) $urls[] = $season->season_poster;
+                if (!empty($season->trailer_url)) $urls[] = $season->trailer_url;
             }
         }
 
-        // Slider image
-        $sliders = DB::table('slider')->get();
-        foreach ($sliders as $slider) {
-            if (!empty($slider->slider_image)) {
-                $urls[] = $slider->slider_image;
+        if (Schema::hasTable('slider')) {
+            foreach (DB::table('slider')->get() as $slider) {
+                if (!empty($slider->slider_image)) $urls[] = $slider->slider_image;
             }
         }
 
-        // Language image
-        $languages = DB::table('language')->get();
-        foreach ($languages as $lang) {
-            if (!empty($lang->language_image)) {
-                $urls[] = $lang->language_image;
+        if (Schema::hasTable('language')) {
+            foreach (DB::table('language')->get() as $lang) {
+                if (!empty($lang->language_image)) $urls[] = $lang->language_image;
             }
         }
 
-        // Actor image
-        $actors = DB::table('actor_director')->get();
-        foreach ($actors as $actor) {
-            if (!empty($actor->ad_image)) {
-                $urls[] = $actor->ad_image;
+        if (Schema::hasTable('actor_director')) {
+            foreach (DB::table('actor_director')->get() as $actor) {
+                if (!empty($actor->ad_image)) $urls[] = $actor->ad_image;
             }
         }
 
-        // Creator contents (Podcasts, Documentaries, Devotionals, News, Short Movies)
-        if (\Illuminate\Support\Facades\Schema::hasTable('creator_contents')) {
-            $creatorContents = DB::table('creator_contents')->get();
-            foreach ($creatorContents as $c) {
-                $fields = ['video_url', 'trailer_url', 'thumbnail', 'thumbnail_url', 'poster_url'];
-                foreach ($fields as $field) {
-                    if (!empty($c->$field)) {
-                        $urls[] = $c->$field;
-                    }
+        if (Schema::hasTable('creator_contents')) {
+            foreach (DB::table('creator_contents')->get() as $c) {
+                foreach (['video_url', 'trailer_url', 'thumbnail', 'thumbnail_url', 'poster_url'] as $field) {
+                    if (!empty($c->$field)) $urls[] = $c->$field;
                 }
             }
         }
 
-        return array_unique(array_filter($urls));
+        return array_values(array_unique(array_filter($urls)));
     }
 
-    /**
-     * Download individual media file and write to local public disk.
-     */
-    protected function downloadFile($url, $settings)
+    protected function extractRelativePath(string $url, ?string $bucket): ?string
     {
-        if (empty($url)) {
-            return;
-        }
-
-        $bucket = $settings->aws_bucket ?? env('AWS_BUCKET', 'NioxPlay');
-        $relativePath = null;
-
-        // Parse absolute S3/B2/local URLs or relative paths
         if (str_starts_with($url, 'http://') || str_starts_with($url, 'https://')) {
-            if (str_contains($url, 'backblazeb2.com')) {
-                // Backblaze B2 URL (path-style, virtual host, or native f005)
-                if (!empty($bucket) && str_contains($url, '/' . $bucket . '/')) {
-                    $parts = explode('/' . $bucket . '/', $url, 2);
-                    $relativePath = $parts[1] ?? null;
-                } elseif (str_contains($url, '/file/' . $bucket . '/')) {
-                    $parts = explode('/file/' . $bucket . '/', $url, 2);
-                    $relativePath = $parts[1] ?? null;
+            $parsed = parse_url($url);
+            $host = strtolower((string) ($parsed['host'] ?? ''));
+            $path = (string) ($parsed['path'] ?? '');
+
+            if (str_contains($host, 'backblazeb2.com')) {
+                if (!empty($bucket) && str_contains($path, '/' . $bucket . '/')) {
+                    $parts = explode('/' . $bucket . '/', $path, 2);
+                    $rel = $parts[1] ?? '';
+                } elseif (!empty($bucket) && str_contains($path, '/file/' . $bucket . '/')) {
+                    $parts = explode('/file/' . $bucket . '/', $path, 2);
+                    $rel = $parts[1] ?? '';
                 } else {
-                    $parsed = parse_url($url, PHP_URL_PATH);
-                    $relativePath = ltrim($parsed, '/');
-                    if (!empty($bucket) && str_starts_with($relativePath, $bucket . '/')) {
-                        $relativePath = substr($relativePath, strlen($bucket) + 1);
+                    $rel = ltrim($path, '/');
+                    if (!empty($bucket) && str_starts_with($rel, $bucket . '/')) {
+                        $rel = substr($rel, strlen($bucket) + 1);
                     }
                 }
-            } elseif (str_contains($url, '/storage/')) {
-                $parts = explode('/storage/', $url, 2);
-                $relativePath = $parts[1] ?? null;
+            } elseif (
+                $host === 'cdn.nioxplay.com' ||
+                $host === 'nioxplay.nioxon.cloud' ||
+                str_contains($host, 'nioxplay.') ||
+                str_contains($host, 'nioxon.') ||
+                str_contains($path, '/storage/')
+            ) {
+                $rel = str_contains($path, '/storage/')
+                    ? (explode('/storage/', $path, 2)[1] ?? '')
+                    : ltrim($path, '/');
             } else {
-                // External third-party links (e.g. YouTube, TMDb, Unsplash)
-                return;
+                return null;
             }
         } else {
-            $relativePath = ltrim($url, '/');
+            $rel = ltrim($url, '/');
+            if (str_starts_with($rel, 'storage/')) {
+                $rel = substr($rel, strlen('storage/'));
+            }
         }
 
-        if (empty($relativePath)) {
+        $rel = strtok($rel, '?') ?: '';
+        // Strip traversal sequences safely
+        $parts = array_filter(explode('/', str_replace('\\', '/', $rel)), fn ($seg) => $seg !== '' && $seg !== '.' && $seg !== '..');
+        $safeRel = implode('/', $parts);
+
+        return $safeRel !== '' ? $safeRel : null;
+    }
+
+    protected function downloadFile(string $url, $settings): void
+    {
+        if (empty($url) || isset($this->visitedDownloads[$url])) {
+            return;
+        }
+        $this->visitedDownloads[$url] = true;
+
+        $bucket = $settings->aws_bucket ?? env('AWS_BUCKET', 'niox-main-bucket');
+        $relativePath = $this->extractRelativePath($url, $bucket);
+        if (!$relativePath) {
             return;
         }
 
-        // Strip query string (such as presigned tokens) for local disk path storage
-        $relativePath = strtok($relativePath, '?');
+        $publicDisk = Storage::disk('public');
+        $alreadyCached = $publicDisk->exists($relativePath) && $publicDisk->size($relativePath) > 0;
 
-        // Path traversal defense
-        $relativePath = str_replace(['..', '//'], ['', '/'], $relativePath);
-        $relativePath = ltrim($relativePath, '/');
+        if (!$alreadyCached) {
+            $streamed = false;
+            $targetPath = $publicDisk->path($relativePath);
+            $dir = dirname($targetPath);
+            if (!is_dir($dir)) {
+                @mkdir($dir, 0755, true);
+            }
+            $tmpPath = $targetPath . '.part';
 
-        // Check if file already exists in local storage
-        if (Storage::disk('public')->exists($relativePath)) {
-            $this->updateLocalReferencePaths($relativePath);
-            return;
-        }
-
-        try {
-            $fileContents = null;
-
-            // 1. If stored on Backblaze B2 / S3, download via S3 Client (transiently configured)
-            if (($settings && $settings->storage_disk === 's3') || config('filesystems.disks.s3.key')) {
+            // 1. Try streaming directly from S3 / Backblaze B2 without loading whole file in RAM
+            if (($settings && ($settings->storage_disk ?? '') === 's3') || config('filesystems.disks.s3.key')) {
                 try {
-                    $fileContents = Storage::disk('s3')->get($relativePath);
-                } catch (\Throwable $s3Ex) {
-                    // Fall back to HTTP
+                    $s3Stream = Storage::disk('s3')->readStream($relativePath);
+                    if (is_resource($s3Stream)) {
+                        $out = @fopen($tmpPath, 'wb');
+                        if (is_resource($out)) {
+                            stream_copy_to_stream($s3Stream, $out);
+                            fclose($out);
+                            $streamed = file_exists($tmpPath) && filesize($tmpPath) > 0;
+                        }
+                        fclose($s3Stream);
+                    }
+                } catch (\Throwable $e) {
+                    if (file_exists($tmpPath)) @unlink($tmpPath);
                 }
             }
 
-            // 2. Fall back to downloading via HTTP request (works seamlessly if $url is presigned)
-            if (!$fileContents) {
-                $downloadUrl = $url;
-                if (!str_starts_with($url, 'http')) {
-                    $serverUrl = config('services.cloud_sync.server_url');
-                    $downloadUrl = rtrim($serverUrl, '/') . '/storage/' . $relativePath;
-                }
+            // 2. Fallback: stream directly to disk via HTTP sink (works with cdn.nioxplay.com or signed URLs)
+            if (!$streamed) {
+                try {
+                    $downloadUrl = str_starts_with($url, 'http')
+                        ? $url
+                        : (rtrim((string) config('services.cloud_sync.server_url'), '/') . '/storage/' . $relativePath);
 
-                $response = Http::withoutVerifying()->timeout(300)->get($downloadUrl);
-                if ($response->successful()) {
-                    $fileContents = $response->body();
+                    $response = Http::withoutVerifying()
+                        ->timeout(600)
+                        ->withOptions(['sink' => $tmpPath])
+                        ->get($downloadUrl);
+
+                    $streamed = $response->successful() && file_exists($tmpPath) && filesize($tmpPath) > 0;
+                    if (!$streamed && file_exists($tmpPath)) {
+                        @unlink($tmpPath);
+                    }
+                } catch (\Throwable $e) {
+                    if (file_exists($tmpPath)) @unlink($tmpPath);
+                    Log::error("[CloudSync] Failed streaming media file {$url}: " . $e->getMessage());
                 }
             }
 
-            if ($fileContents) {
-                Storage::disk('public')->put($relativePath, $fileContents);
-                $this->updateLocalReferencePaths($relativePath);
-            } else {
-                Log::warning("[CloudSync] Could not retrieve file contents for media asset: " . $url);
+            if ($streamed && file_exists($tmpPath)) {
+                @rename($tmpPath, $targetPath);
+                $alreadyCached = true;
             }
-        } catch (\Exception $e) {
-            Log::error("[CloudSync] Failed to download media file: " . $url . " | Error: " . $e->getMessage());
+        }
+
+        if ($alreadyCached) {
+            $this->rewriteCatalogReferencesToLocal($url, $relativePath);
+
+            // Recursively sync HLS child playlists & .ts / .m4s segments for offline playback
+            if (str_ends_with(strtolower($relativePath), '.m3u8')) {
+                $this->downloadHlsChildren($url, $relativePath, $settings);
+            }
         }
     }
 
-    /**
-     * Updates local file paths for creator contents so edge passengers stream locally
-     */
-    protected function updateLocalReferencePaths($relativePath)
+    protected function downloadHlsChildren(string $playlistUrl, string $playlistRelPath, $settings): void
     {
-        if (!\Illuminate\Support\Facades\Schema::hasTable('creator_contents')) {
+        $publicDisk = Storage::disk('public');
+        $content = $publicDisk->get($playlistRelPath);
+        if (empty($content)) {
             return;
         }
 
-        // Match video
-        DB::table('creator_contents')
-            ->where('video_url', 'like', '%' . $relativePath . '%')
-            ->update(['local_video_path' => $relativePath]);
+        $cleanPlaylistUrl = strtok($playlistUrl, '?') ?: $playlistUrl;
+        $baseUrlDir = str_starts_with($cleanPlaylistUrl, 'http')
+            ? (rtrim(dirname($cleanPlaylistUrl), '/') . '/')
+            : (rtrim((string) config('services.cloud_sync.server_url'), '/') . '/storage/' . trim(dirname($playlistRelPath), './') . '/');
 
-        // Match thumbnail
-        DB::table('creator_contents')
-            ->where(function ($q) use ($relativePath) {
-                $q->where('thumbnail', 'like', '%' . $relativePath . '%')
-                  ->orWhere('thumbnail_url', 'like', '%' . $relativePath . '%');
-            })
-            ->update(['local_thumbnail_path' => $relativePath]);
+        foreach (preg_split('/\r\n|\r|\n/', $content) as $line) {
+            $trimmed = trim($line);
+            if ($trimmed === '') {
+                continue;
+            }
+
+            // Capture URI="..." inside #EXT-X-MEDIA or #EXT-X-KEY tags
+            if (str_starts_with($trimmed, '#')) {
+                if (preg_match('/URI="([^"]+)"/', $trimmed, $m)) {
+                    $childRef = $m[1];
+                } else {
+                    continue;
+                }
+            } else {
+                $childRef = $trimmed;
+            }
+
+            $childUrl = str_starts_with($childRef, 'http') ? $childRef : ($baseUrlDir . ltrim($childRef, '/'));
+            $this->downloadFile($childUrl, $settings);
+        }
+    }
+
+    protected function rewriteCatalogReferencesToLocal(string $originalUrl, string $relativePath): void
+    {
+        $localWebPath = 'storage/' . ltrim($relativePath, '/');
+
+        $tableFields = [
+            'movie_videos' => ['video_image_thumb', 'video_image', 'trailer_url', 'video_url', 'video_url_480', 'video_url_720', 'video_url_1080', 'download_url', 'subtitle_url1', 'subtitle_url2', 'subtitle_url3'],
+            'episodes' => ['video_image', 'video_url', 'video_url_480', 'video_url_720', 'video_url_1080', 'download_url', 'subtitle_url1', 'subtitle_url2', 'subtitle_url3'],
+            'series' => ['series_poster'],
+            'season' => ['season_poster', 'trailer_url'],
+            'slider' => ['slider_image'],
+            'language' => ['language_image'],
+            'actor_director' => ['ad_image'],
+        ];
+
+        foreach ($tableFields as $table => $fields) {
+            if (!Schema::hasTable($table)) continue;
+            foreach ($fields as $field) {
+                DB::table($table)->where($field, $originalUrl)->update([$field => $localWebPath]);
+            }
+        }
+
+        if (Schema::hasTable('creator_contents')) {
+            DB::table('creator_contents')
+                ->where('video_url', 'like', '%' . $relativePath . '%')
+                ->update(['local_video_path' => $relativePath, 'video_url' => $localWebPath]);
+
+            DB::table('creator_contents')
+                ->where(function ($q) use ($relativePath) {
+                    $q->where('thumbnail', 'like', '%' . $relativePath . '%')
+                      ->orWhere('thumbnail_url', 'like', '%' . $relativePath . '%');
+                })
+                ->update(['local_thumbnail_path' => $relativePath]);
+        }
     }
 }
