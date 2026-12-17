@@ -2909,6 +2909,11 @@ class AppApiController extends Controller
             ->where(function($query) {
                 $query->whereNull('end_date')
                       ->orWhereDate('end_date', '>=', now());
+            })
+            ->where(function($query) {
+                $query->whereNull('budget')
+                      ->orWhere('budget', '<=', 0)
+                      ->orWhereRaw('COALESCE(spent, 0) < budget');
             });
 
         // 1. Placement filter
@@ -2947,10 +2952,20 @@ class AppApiController extends Controller
         });
 
         // 3. Active days of week
-        $query->where(function ($q) use ($currentDay) {
+        $dayOfWeekNum = (int)\Carbon\Carbon::now()->dayOfWeek;
+        $dayOfWeekIso = (int)\Carbon\Carbon::now()->dayOfWeekIso;
+        $dayNameFull = strtolower(\Carbon\Carbon::now()->format('l'));
+
+        $query->where(function ($q) use ($currentDay, $dayOfWeekNum, $dayOfWeekIso, $dayNameFull) {
             $q->whereNull('active_days')
               ->orWhereJsonContains('active_days', $currentDay)
-              ->orWhere('active_days', 'like', "%{$currentDay}%");
+              ->orWhereJsonContains('active_days', $dayNameFull)
+              ->orWhereJsonContains('active_days', $dayOfWeekNum)
+              ->orWhereJsonContains('active_days', (string)$dayOfWeekNum)
+              ->orWhereJsonContains('active_days', $dayOfWeekIso)
+              ->orWhereJsonContains('active_days', (string)$dayOfWeekIso)
+              ->orWhere('active_days', 'like', "%\"{$currentDay}\"%")
+              ->orWhere('active_days', 'like', "%{$dayOfWeekNum}%");
         });
 
         // 4. Content Type targeting

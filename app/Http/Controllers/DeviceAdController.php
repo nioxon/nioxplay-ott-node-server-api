@@ -22,7 +22,7 @@ class DeviceAdController extends Controller
 
     public function track(Request $request)
     {
-        $event = $request->input('event', 'impression');
+        $event = $request->input('event') ?: $request->input('event_type', 'impression');
         return $this->recordLog($request, $event);
     }
 

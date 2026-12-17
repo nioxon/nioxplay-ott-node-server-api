@@ -80,6 +80,7 @@ Route::prefix('v1')->group(function () {
     Route::post('ad_impression', [DeviceAdController::class, 'impression']);
     Route::post('ad_click', [DeviceAdController::class, 'click']);
     Route::post('ad_track', [DeviceAdController::class, 'track']);
+    Route::post('ads/track', [DeviceAdController::class, 'track']);
    
     // =========================================================================
     // CONTENT CATALOG (MOVIES, SHOWS, MASALA)
