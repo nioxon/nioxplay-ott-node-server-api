@@ -70,6 +70,9 @@ Route::prefix('v1')->group(function () {
     // =========================================================================
     Route::get('/', [AppApiController::class, 'index']);
     Route::post('app_details', [AppApiController::class, 'app_details']);
+    Route::get('pages', function () {
+        return response()->json(['success' => true, 'data' => []]);
+    });
 
     // =========================================================================
     // AUTHENTICATION
