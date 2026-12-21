@@ -70,12 +70,55 @@ class SyncFromCloudCommand extends Command
                         continue;
                     }
                     $this->comment("Updating table: {$table} (" . count($rows) . ' rows)...');
-                    $allowedColumns = array_flip(Schema::getColumnListing($table));
+
+                    $columnsMeta = Schema::getColumns($table);
+                    $allowedColumns = [];
+                    $requiredDefaults = [];
+                    foreach ($columnsMeta as $colInfo) {
+                        $colName = $colInfo['name'];
+                        $allowedColumns[$colName] = true;
+
+                        if (empty($colInfo['nullable']) && $colInfo['default'] === null && empty($colInfo['auto_increment'])) {
+                            $typeName = strtolower((string) ($colInfo['type_name'] ?? ''));
+                            if (str_contains($typeName, 'int') || str_contains($typeName, 'decimal') || str_contains($typeName, 'float') || str_contains($typeName, 'double') || str_contains($typeName, 'bit')) {
+                                $requiredDefaults[$colName] = 0;
+                            } elseif (str_contains($typeName, 'datetime') || str_contains($typeName, 'timestamp')) {
+                                $requiredDefaults[$colName] = now()->toDateTimeString();
+                            } elseif ($typeName === 'date') {
+                                $requiredDefaults[$colName] = now()->toDateString();
+                            } else {
+                                $requiredDefaults[$colName] = '';
+                            }
+                        }
+                    }
+
                     DB::table($table)->delete();
-                    $filteredRows = array_map(
-                        fn ($r) => array_intersect_key((array) $r, $allowedColumns),
-                        $rows
-                    );
+
+                    $filteredRows = [];
+                    foreach ($rows as $r) {
+                        $raw = (array) $r;
+                        $row = array_intersect_key($raw, $allowedColumns);
+
+                        // Map cloud legacy column equivalents if target column missing
+                        if ($table === 'series' && isset($allowedColumns['series_genre_id']) && !isset($row['series_genre_id'])) {
+                            $row['series_genre_id'] = (string) ($raw['series_genres'] ?? '');
+                        }
+
+                        foreach ($row as $k => $v) {
+                            if (is_array($v) || is_object($v)) {
+                                $row[$k] = json_encode($v);
+                            }
+                        }
+
+                        foreach ($requiredDefaults as $reqCol => $fallbackVal) {
+                            if (!array_key_exists($reqCol, $row) || $row[$reqCol] === null) {
+                                $row[$reqCol] = $fallbackVal;
+                            }
+                        }
+
+                        $filteredRows[] = $row;
+                    }
+
                     $chunks = array_chunk($filteredRows, 200);
                     foreach ($chunks as $chunk) {
                         if (!empty($chunk)) {
