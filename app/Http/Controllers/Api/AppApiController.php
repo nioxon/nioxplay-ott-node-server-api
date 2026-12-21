@@ -481,7 +481,10 @@ class AppApiController extends Controller
                      
                     if($watched_videos->video_type=="Movies")
                     {
-                        $thumb_image=URL::to('/'.recently_watched_info($watched_videos->video_type,$watched_videos->video_id)->video_image);
+                        $watched_info = recently_watched_info($watched_videos->video_type,$watched_videos->video_id);
+                        if(!$watched_info) continue;
+
+                        $thumb_image=URL::to('/'.$watched_info->video_image);
 
                         $video_thumb_image=$thumb_image?$thumb_image:"";
 
@@ -494,14 +497,16 @@ class AppApiController extends Controller
                     }
                     else if($watched_videos->video_type=="Episodes")
                     { 
-                        $thumb_image= URL::to('/'.recently_watched_info($watched_videos->video_type,$watched_videos->video_id)->video_image);   
+                        $watched_info = recently_watched_info($watched_videos->video_type,$watched_videos->video_id);
+                        $episode_info = Episodes::where('id',$watched_videos->video_id)->first();
+                        if(!$watched_info || !$episode_info) continue;
+
+                        $thumb_image= URL::to('/'.$watched_info->video_image);   
 
                         $video_thumb_image=$thumb_image?$thumb_image:"";
 
-                        $video_id=recently_watched_info($watched_videos->video_type,$watched_videos->video_id)->episode_series_id;
+                        $video_id=$watched_info->episode_series_id;
                         $video_type="Shows";
-
-                        $episode_info = Episodes::where('id',$watched_videos->video_id)->first();
                             
                         $season_id= $episode_info->episode_season_id;
                         $episode_id= $episode_info->id;
@@ -592,17 +597,17 @@ class AppApiController extends Controller
 
 
         $home_sections = HomeSections::where('status',1)->orderby('id')->get();
-        
+        $response['home_sections'] = [];
 
         foreach($home_sections as $sections_data)
         {   
             if($sections_data->post_type=="Movie")
             {
-                foreach(explode(",",$sections_data->movie_ids) as $movie_data)
+                foreach(array_filter(explode(",",(string)$sections_data->movie_ids)) as $movie_data)
                 {
-                    $movies_info = Movies::where('id',$movie_data)->first();
+                    $movies_info = Movies::where('id',trim($movie_data))->first();
 
-                    if($movies_info->status==1)
+                    if($movies_info && $movies_info->status==1)
                     {
                         $video_id=$movies_info->id;
                         $video_type="Movie";
@@ -626,11 +631,11 @@ class AppApiController extends Controller
 
             if($sections_data->post_type=="Shows")
             {
-                foreach(explode(",",$sections_data->show_ids) as $show_data)
+                foreach(array_filter(explode(",",(string)$sections_data->show_ids)) as $show_data)
                 {
-                    $series_info = Series::where('id',$show_data)->first();
+                    $series_info = Series::where('id',trim($show_data))->first();
 
-                    if($series_info->status==1)
+                    if($series_info && $series_info->status==1)
                     {
                         $video_id=$series_info->id;
                         $video_type="Shows";
@@ -665,14 +670,15 @@ class AppApiController extends Controller
         $id = $request->input('id');
 
         $home_section = HomeSections::where('id',$id)->where('status',1)->first();
+        $response = ['home_sections' => []];
 
-        if($home_section->post_type=="Movie")
+        if($home_section && $home_section->post_type=="Movie")
         {
-            foreach(explode(",",$home_section->movie_ids) as $movie_data)
+            foreach(array_filter(explode(",",(string)$home_section->movie_ids)) as $movie_data)
             {
-                $movies_info = Movies::where('id',$movie_data)->first();
+                $movies_info = Movies::where('id',trim($movie_data))->first();
 
-                if($movies_info->status==1)
+                if($movies_info && $movies_info->status==1)
                 {
                     $video_id=$movies_info->id;
                     $video_type="Movie";
@@ -691,13 +697,13 @@ class AppApiController extends Controller
             $response['home_sections'][]=array("home_id"=>$home_section->id,"home_title"=>$home_section->section_name,"home_type"=>$home_section->post_type,"home_content"=>$home_content1);
         }
 
-        if($home_section->post_type=="Shows")
+        if($home_section && $home_section->post_type=="Shows")
         {
-            foreach(explode(",",$home_section->show_ids) as $show_data)
+            foreach(array_filter(explode(",",(string)$home_section->show_ids)) as $show_data)
             {
-                $series_info = Series::where('id',$show_data)->first();
+                $series_info = Series::where('id',trim($show_data))->first();
 
-                if($series_info->status==1)
+                if($series_info && $series_info->status==1)
                 {
                     $video_id=$series_info->id;
                     $video_type="Shows";
