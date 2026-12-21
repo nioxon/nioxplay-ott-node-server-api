@@ -424,22 +424,40 @@ class SyncFromCloudCommand extends Command
 
         foreach ($tableFields as $table => $fields) {
             if (!Schema::hasTable($table)) continue;
+            $existingCols = array_flip(Schema::getColumnListing($table));
             foreach ($fields as $field) {
+                if (!isset($existingCols[$field])) continue;
                 DB::table($table)->where($field, $originalUrl)->update([$field => $localWebPath]);
             }
         }
 
         if (Schema::hasTable('creator_contents')) {
-            DB::table('creator_contents')
-                ->where('video_url', 'like', '%' . $relativePath . '%')
-                ->update(['local_video_path' => $relativePath, 'video_url' => $localWebPath]);
+            $creatorCols = array_flip(Schema::getColumnListing('creator_contents'));
+            if (isset($creatorCols['video_url']) && isset($creatorCols['local_video_path'])) {
+                DB::table('creator_contents')
+                    ->where('video_url', 'like', '%' . $relativePath . '%')
+                    ->update(['local_video_path' => $relativePath, 'video_url' => $localWebPath]);
+            }
 
-            DB::table('creator_contents')
-                ->where(function ($q) use ($relativePath) {
-                    $q->where('thumbnail', 'like', '%' . $relativePath . '%')
-                      ->orWhere('thumbnail_url', 'like', '%' . $relativePath . '%');
-                })
-                ->update(['local_thumbnail_path' => $relativePath]);
+            if (isset($creatorCols['local_thumbnail_path'])) {
+                $thumbFields = array_values(array_filter(
+                    ['thumbnail', 'thumbnail_url', 'poster_url'],
+                    fn ($col) => isset($creatorCols[$col])
+                ));
+                if (!empty($thumbFields)) {
+                    DB::table('creator_contents')
+                        ->where(function ($q) use ($thumbFields, $relativePath) {
+                            foreach ($thumbFields as $idx => $col) {
+                                if ($idx === 0) {
+                                    $q->where($col, 'like', '%' . $relativePath . '%');
+                                } else {
+                                    $q->orWhere($col, 'like', '%' . $relativePath . '%');
+                                }
+                            }
+                        })
+                        ->update(['local_thumbnail_path' => $relativePath]);
+                }
+            }
         }
     }
 }

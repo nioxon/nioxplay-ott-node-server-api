@@ -42,6 +42,11 @@ class CreatorContent extends Model
         'layout_format',
         'sound_track',
         'published_at',
+        'language',
+        'admin_notes',
+        'thumbnail_url',
+        'poster_url',
+        'trailer_url',
     ];
 
     protected $casts = [

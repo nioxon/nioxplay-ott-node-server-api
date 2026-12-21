@@ -73,6 +73,26 @@ return new class extends Migration
                 $table->string('currency_code')->nullable()->change();
             });
         }
+
+        if (Schema::hasTable('creator_contents')) {
+            Schema::table('creator_contents', function (Blueprint $table) {
+                if (!Schema::hasColumn('creator_contents', 'language')) {
+                    $table->string('language', 100)->nullable()->default('Hindi')->after('genre');
+                }
+                if (!Schema::hasColumn('creator_contents', 'admin_notes')) {
+                    $table->text('admin_notes')->nullable()->after('approval_status');
+                }
+                if (!Schema::hasColumn('creator_contents', 'thumbnail_url')) {
+                    $table->text('thumbnail_url')->nullable()->after('thumbnail');
+                }
+                if (!Schema::hasColumn('creator_contents', 'poster_url')) {
+                    $table->text('poster_url')->nullable()->after('thumbnail_url');
+                }
+                if (!Schema::hasColumn('creator_contents', 'trailer_url')) {
+                    $table->text('trailer_url')->nullable()->after('video_url');
+                }
+            });
+        }
     }
 
     public function down(): void
