@@ -59,6 +59,7 @@ class EdgeProvisionCommand extends Command
             'NIOXADS_API_URL' => $cloudUrl,
             'NIOX_MASTER_API_URL' => $cloudUrl . '/api/v1/ads/track',
             'NIOXADS_DEVICE_ID' => $deviceUid,
+            'NIOXADS_API_TOKEN' => $deviceSecret,
             'NIOXADS_DEVICE_TOKEN' => $deviceSecret,
         ];
 
