@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -12,10 +13,22 @@ use Illuminate\Support\Facades\Storage;
 
 class SyncFromCloudCommand extends Command
 {
-    protected $signature = 'ott:sync-cloud {--force : Force sync even if errors occur}';
+    protected $signature = 'ott:sync-cloud
+        {--force : Force sync even if errors occur}
+        {--images-only : Sync catalog database and images/posters/subtitles only (skip large video/HLS files)}
+        {--videos-first : Download videos/HLS streams before images}';
+
     protected $description = 'Synchronize content catalog database and media assets (including CDN & HLS chunks) from cloud server to local server.';
 
     protected array $visitedDownloads = [];
+
+    protected array $stats = [
+        'downloaded' => 0,
+        'cached' => 0,
+        'missing' => 0,
+        'failed' => 0,
+        'bytes' => 0,
+    ];
 
     public function handle(): int
     {
@@ -28,6 +41,24 @@ class SyncFromCloudCommand extends Command
             return Command::FAILURE;
         }
 
+        $publicRoot = Storage::disk('public')->path('');
+        if (!is_dir($publicRoot) && !@mkdir($publicRoot, 0775, true) && !is_dir($publicRoot)) {
+            $this->error("Storage directory could not be created: {$publicRoot}");
+            return Command::FAILURE;
+        }
+        if (!is_writable($publicRoot)) {
+            $this->error("Storage directory is not writable by current user: {$publicRoot}");
+            $this->comment('Run with www-data or fix ownership: sudo chown -R www-data:www-data ' . dirname($publicRoot));
+            return Command::FAILURE;
+        }
+        if (!is_link(public_path('storage')) && !is_dir(public_path('storage'))) {
+            try {
+                Artisan::call('storage:link');
+            } catch (\Throwable $e) {
+                $this->warn('Could not verify public/storage symlink: ' . $e->getMessage());
+            }
+        }
+
         $this->info('====================================================');
         $this->info('Starting OTT Cloud-to-Local Catalog Sync...');
         $this->info('Cloud Endpoint: ' . $serverUrl);
@@ -36,7 +67,11 @@ class SyncFromCloudCommand extends Command
         try {
             $response = Http::withoutVerifying()
                 ->withToken($token)
-                ->timeout(180)
+                ->withOptions([
+                    'force_ip_resolve' => 'v4',
+                    'connect_timeout' => 15,
+                    'timeout' => 180,
+                ])
                 ->get(rtrim($serverUrl, '/') . '/api/v1/sync/cloud-data');
 
             if (!$response->successful()) {
@@ -156,29 +191,76 @@ class SyncFromCloudCommand extends Command
             ]);
         }
 
-        $mediaUrls = $this->collectMediaUrls();
-        if (empty($mediaUrls)) {
-            $this->info('No media files found to sync.');
+        $bucket = $settings->aws_bucket ?? env('AWS_BUCKET', 'niox-main-bucket');
+        $rawMediaUrls = $this->collectMediaUrls();
+
+        // Filter out non-syncable third-party URLs (e.g. YouTube) up-front and partition images vs videos
+        $imageUrls = [];
+        $videoUrls = [];
+        foreach ($rawMediaUrls as $url) {
+            if (!$this->extractRelativePath((string) $url, $bucket)) {
+                continue;
+            }
+            if ($this->isVideoOrPlaylistUrl((string) $url)) {
+                $videoUrls[] = $url;
+            } else {
+                $imageUrls[] = $url;
+            }
+        }
+
+        if ($this->option('images-only')) {
+            $videoUrls = [];
+        }
+
+        $queue = $this->option('videos-first')
+            ? array_merge($videoUrls, $imageUrls)
+            : array_merge($imageUrls, $videoUrls);
+
+        if (empty($queue)) {
+            $this->info('No downloadable cloud media assets found.');
             return Command::SUCCESS;
         }
 
-        $this->info('Found ' . count($mediaUrls) . ' unique media references. Streaming assets to disk...');
+        $this->info(sprintf(
+            'Found %d syncable assets (%d images/subtitles, %d videos/HLS). Streaming via CDN first...',
+            count($queue),
+            count($imageUrls),
+            count($videoUrls)
+        ));
 
-        $bar = $this->output->createProgressBar(count($mediaUrls));
-        $bar->start();
-        foreach ($mediaUrls as $url) {
-            $this->downloadFile((string) $url, $settings);
-            $bar->advance();
+        $startedAt = microtime(true);
+        $total = count($queue);
+        foreach ($queue as $idx => $url) {
+            $this->downloadFile((string) $url, $settings, [
+                'index' => $idx + 1,
+                'total' => $total,
+            ]);
         }
-        $bar->finish();
 
         if (function_exists('clear_api_cache')) {
             clear_api_cache();
         }
 
-        $this->newLine(2);
+        $elapsed = round(microtime(true) - $startedAt, 1);
+        $this->newLine();
+        $this->info(sprintf(
+            'Sync Summary (%ss): Downloaded=%d (%s) | Cached=%d | Missing(404)=%d | Failed=%d',
+            $elapsed,
+            $this->stats['downloaded'],
+            $this->formatBytes($this->stats['bytes']),
+            $this->stats['cached'],
+            $this->stats['missing'],
+            $this->stats['failed']
+        ));
         $this->info('OTT Catalog & Media Sync Completed Successfully!');
+
         return Command::SUCCESS;
+    }
+
+    protected function isVideoOrPlaylistUrl(string $url): bool
+    {
+        $path = strtolower((string) strtok($url, '?'));
+        return (bool) preg_match('/\.(mp4|mov|m4v|webm|mkv|avi|ts|m4s|m3u8)$/', $path);
     }
 
     protected function collectMediaUrls(): array
@@ -292,7 +374,39 @@ class SyncFromCloudCommand extends Command
         return $safeRel !== '' ? $safeRel : null;
     }
 
-    protected function downloadFile(string $url, $settings): void
+    protected function resolveCdnBase($settings): string
+    {
+        $raw = $settings->aws_url ?? config('filesystems.disks.s3.url') ?? env('CDN_URL', '');
+        $trimmed = rtrim((string) $raw, '/');
+        return $trimmed !== '' ? $trimmed : 'https://cdn.nioxplay.com';
+    }
+
+    protected function buildHttpCandidates(string $url, string $relativePath, $settings): array
+    {
+        $cdnBase = $this->resolveCdnBase($settings);
+        $serverUrl = rtrim((string) config('services.cloud_sync.server_url'), '/');
+        $candidates = [];
+
+        if (str_starts_with($url, 'http://') || str_starts_with($url, 'https://')) {
+            if (str_contains(strtolower($url), 'backblazeb2.com') && $cdnBase !== '') {
+                $candidates[] = $cdnBase . '/' . $relativePath;
+            }
+            $candidates[] = $url;
+        } else {
+            if ($cdnBase !== '') {
+                $candidates[] = $cdnBase . '/' . $relativePath;
+            }
+            $usingCloudS3 = $settings && ($settings->storage_disk ?? '') === 's3';
+            if ($serverUrl !== '' && (!$usingCloudS3 || $cdnBase === '')) {
+                $candidates[] = $serverUrl . '/' . $relativePath;
+                $candidates[] = $serverUrl . '/storage/' . $relativePath;
+            }
+        }
+
+        return array_values(array_unique(array_filter($candidates)));
+    }
+
+    protected function downloadFile(string $url, $settings, ?array $progressCtx = null): void
     {
         if (empty($url) || isset($this->visitedDownloads[$url])) {
             return;
@@ -308,58 +422,96 @@ class SyncFromCloudCommand extends Command
         $publicDisk = Storage::disk('public');
         $alreadyCached = $publicDisk->exists($relativePath) && $publicDisk->size($relativePath) > 0;
 
-        if (!$alreadyCached) {
+        $label = basename($relativePath);
+        $prefix = $progressCtx
+            ? sprintf('[%d/%d %d%%] ', $progressCtx['index'], $progressCtx['total'], (int) floor(($progressCtx['index'] / max(1, $progressCtx['total'])) * 100))
+            : '  [HLS] ';
+
+        if ($alreadyCached) {
+            $this->stats['cached']++;
+            if ($progressCtx) {
+                $this->renderLiveLine($prefix . $label . ' (cached)', false);
+            }
+        } else {
             $streamed = false;
+            $sawCdn404 = false;
             $targetPath = $publicDisk->path($relativePath);
             $dir = dirname($targetPath);
-            if (!is_dir($dir)) {
-                @mkdir($dir, 0755, true);
+            if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+                $this->stats['failed']++;
+                $this->error("Cannot create directory: {$dir}");
+                return;
             }
             $tmpPath = $targetPath . '.part';
 
-            // 1. Try streaming directly from S3 / Backblaze B2 without loading whole file in RAM
-            if (($settings && ($settings->storage_disk ?? '') === 's3') || config('filesystems.disks.s3.key')) {
+            // 1. Try fast Cloudflare CDN / HTTP streaming first (supports HTTP Range resume & live progress)
+            $candidates = $this->buildHttpCandidates($url, $relativePath, $settings);
+            foreach ($candidates as $candidateUrl) {
+                if ($progressCtx) {
+                    $this->renderLiveLine($prefix . $label . ' ... connecting', false);
+                }
+                $result = $this->streamHttpToFile($candidateUrl, $tmpPath, $prefix . $label);
+                if ($result['status'] === 'ok') {
+                    $streamed = true;
+                    $this->stats['bytes'] += $result['bytes'];
+                    break;
+                }
+                if ($result['status'] === 'not_found') {
+                    if (str_contains($candidateUrl, 'cdn.nioxplay.com')) {
+                        $sawCdn404 = true;
+                    }
+                    continue;
+                }
+            }
+
+            // 2. Fallback to S3/Backblaze B2 stream only if HTTP failed (or CDN isn't backing this bucket)
+            $canTryS3 = !$streamed && !$sawCdn404 && (($settings && ($settings->storage_disk ?? '') === 's3') || config('filesystems.disks.s3.key'));
+            if ($canTryS3) {
                 try {
                     $s3Stream = Storage::disk('s3')->readStream($relativePath);
                     if (is_resource($s3Stream)) {
-                        $out = @fopen($tmpPath, 'wb');
+                        $out = fopen($tmpPath, 'wb');
                         if (is_resource($out)) {
-                            stream_copy_to_stream($s3Stream, $out);
+                            $copied = stream_copy_to_stream($s3Stream, $out);
                             fclose($out);
                             $streamed = file_exists($tmpPath) && filesize($tmpPath) > 0;
+                            if ($streamed && is_int($copied)) {
+                                $this->stats['bytes'] += $copied;
+                            }
                         }
                         fclose($s3Stream);
                     }
                 } catch (\Throwable $e) {
-                    if (file_exists($tmpPath)) @unlink($tmpPath);
-                }
-            }
-
-            // 2. Fallback: stream directly to disk via HTTP sink (works with cdn.nioxplay.com or signed URLs)
-            if (!$streamed) {
-                try {
-                    $downloadUrl = str_starts_with($url, 'http')
-                        ? $url
-                        : (rtrim((string) config('services.cloud_sync.server_url'), '/') . '/storage/' . $relativePath);
-
-                    $response = Http::withoutVerifying()
-                        ->timeout(600)
-                        ->withOptions(['sink' => $tmpPath])
-                        ->get($downloadUrl);
-
-                    $streamed = $response->successful() && file_exists($tmpPath) && filesize($tmpPath) > 0;
-                    if (!$streamed && file_exists($tmpPath)) {
+                    if (file_exists($tmpPath) && filesize($tmpPath) === 0) {
                         @unlink($tmpPath);
                     }
-                } catch (\Throwable $e) {
-                    if (file_exists($tmpPath)) @unlink($tmpPath);
-                    Log::error("[CloudSync] Failed streaming media file {$url}: " . $e->getMessage());
+                    Log::warning("[CloudSync] S3 fallback failed for {$relativePath}: " . $e->getMessage());
                 }
             }
 
-            if ($streamed && file_exists($tmpPath)) {
-                @rename($tmpPath, $targetPath);
+            if ($streamed && file_exists($tmpPath) && filesize($tmpPath) > 0) {
+                if (!@rename($tmpPath, $targetPath)) {
+                    $this->stats['failed']++;
+                    $this->error("Failed moving {$tmpPath} -> {$targetPath}");
+                    return;
+                }
                 $alreadyCached = true;
+                $this->stats['downloaded']++;
+                if ($progressCtx) {
+                    $this->renderLiveLine($prefix . $label . ' -> OK (' . $this->formatBytes((int) filesize($targetPath)) . ')', true);
+                }
+            } else {
+                if ($sawCdn404 && !$canTryS3) {
+                    $this->stats['missing']++;
+                    if ($progressCtx) {
+                        $this->renderLiveLine($prefix . $label . ' -> 404 (not on CDN)', false);
+                    }
+                } else {
+                    $this->stats['failed']++;
+                    if ($progressCtx) {
+                        $this->renderLiveLine($prefix . $label . ' -> FAILED (will retry next sync)', true);
+                    }
+                }
             }
         }
 
@@ -371,6 +523,159 @@ class SyncFromCloudCommand extends Command
                 $this->downloadHlsChildren($url, $relativePath, $settings);
             }
         }
+    }
+
+    protected function streamHttpToFile(string $downloadUrl, string $tmpPath, string $label): array
+    {
+        $existingBytes = (file_exists($tmpPath) && filesize($tmpPath) > 0) ? (int) filesize($tmpPath) : 0;
+
+        $ch = curl_init($downloadUrl);
+        if ($ch === false) {
+            return ['status' => 'error', 'bytes' => 0];
+        }
+
+        $httpCode = 0;
+        $contentLength = 0;
+        $fh = null;
+        $isAppend = false;
+        $writtenNow = 0;
+        $startTick = microtime(true);
+        $lastPrint = $startTick;
+
+        $curlOpts = [
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_MAXREDIRS => 5,
+            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => false,
+            CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
+            CURLOPT_CONNECTTIMEOUT => 15,
+            CURLOPT_TIMEOUT => 0,
+            CURLOPT_LOW_SPEED_LIMIT => 1024,
+            CURLOPT_LOW_SPEED_TIME => 60,
+            CURLOPT_NOPROGRESS => false,
+            CURLOPT_HEADERFUNCTION => function ($chHandle, $headerLine) use (&$httpCode, &$contentLength, &$fh, &$isAppend, $existingBytes) {
+                $trimmed = trim($headerLine);
+                if (preg_match('#^HTTP/\S+\s+(\d{3})#i', $trimmed, $m)) {
+                    $httpCode = (int) $m[1];
+                    $contentLength = 0;
+                    // Reset file handle if following a 3xx redirect
+                    if (is_resource($fh)) {
+                        fclose($fh);
+                        $fh = null;
+                    }
+                    $isAppend = ($httpCode === 206 && $existingBytes > 0);
+                } elseif (preg_match('#^Content-Length:\s*(\d+)#i', $trimmed, $m)) {
+                    $contentLength = (int) $m[1];
+                }
+                return strlen($headerLine);
+            },
+            CURLOPT_WRITEFUNCTION => function ($chHandle, $chunk) use (&$httpCode, &$fh, &$isAppend, &$writtenNow, $tmpPath) {
+                if ($httpCode !== 200 && $httpCode !== 206) {
+                    return strlen($chunk);
+                }
+                if (!is_resource($fh)) {
+                    $mode = $isAppend ? 'ab' : 'wb';
+                    $fh = @fopen($tmpPath, $mode);
+                    if (!is_resource($fh)) {
+                        return 0;
+                    }
+                }
+                $bytes = fwrite($fh, $chunk);
+                if ($bytes === false) {
+                    return 0;
+                }
+                $writtenNow += $bytes;
+                return $bytes;
+            },
+            CURLOPT_PROGRESSFUNCTION => function ($chHandle, $dlTotal, $dlNow) use (&$httpCode, &$isAppend, &$lastPrint, $existingBytes, $startTick, $label) {
+                if ($httpCode !== 200 && $httpCode !== 206) {
+                    return 0;
+                }
+                $now = microtime(true);
+                if (($now - $lastPrint) < 1.0) {
+                    return 0;
+                }
+                $lastPrint = $now;
+                $currentTotal = $isAppend ? ($existingBytes + (int) $dlNow) : (int) $dlNow;
+                $totalExpected = ($isAppend && $dlTotal > 0) ? ($existingBytes + (int) $dlTotal) : (int) $dlTotal;
+                $speed = $dlNow / max(0.1, $now - $startTick);
+                $pct = $totalExpected > 0 ? sprintf(' (%d%%)', min(100, (int) floor(($currentTotal / $totalExpected) * 100))) : '';
+                $sizeStr = $totalExpected > 0
+                    ? ($this->formatBytes($currentTotal) . ' / ' . $this->formatBytes($totalExpected))
+                    : $this->formatBytes($currentTotal);
+                $this->renderLiveLine(sprintf('%s ... %s%s [%s/s]', $label, $sizeStr, $pct, $this->formatBytes((int) $speed)), false);
+                return 0;
+            },
+        ];
+
+        if ($existingBytes > 0) {
+            $curlOpts[CURLOPT_RANGE] = "{$existingBytes}-";
+        }
+
+        curl_setopt_array($ch, $curlOpts);
+        $ok = curl_exec($ch);
+        $curlErr = curl_error($ch);
+        curl_close($ch);
+
+        if (is_resource($fh)) {
+            fclose($fh);
+        }
+
+        // If existing .part is already >= remote size, restart cleanly from byte 0
+        if ($httpCode === 416 && $existingBytes > 0) {
+            @unlink($tmpPath);
+            return $this->streamHttpToFile($downloadUrl, $tmpPath, $label);
+        }
+
+        if ($httpCode === 404 || $httpCode === 403) {
+            if (file_exists($tmpPath) && filesize($tmpPath) === 0) {
+                @unlink($tmpPath);
+            }
+            return ['status' => 'not_found', 'bytes' => 0];
+        }
+
+        if (!$ok || ($httpCode !== 200 && $httpCode !== 206)) {
+            if ($curlErr !== '') {
+                Log::warning("[CloudSync] cURL error for {$downloadUrl}: {$curlErr}");
+            }
+            if (file_exists($tmpPath) && filesize($tmpPath) === 0) {
+                @unlink($tmpPath);
+            }
+            return ['status' => 'error', 'bytes' => $writtenNow];
+        }
+
+        clearstatcache(true, $tmpPath);
+        $totalExpected = ($isAppend && $contentLength > 0) ? ($existingBytes + $contentLength) : $contentLength;
+        $finalSize = file_exists($tmpPath) ? (int) filesize($tmpPath) : 0;
+        if ($finalSize <= 0 || ($totalExpected > 0 && $finalSize < $totalExpected)) {
+            return ['status' => 'error', 'bytes' => $writtenNow];
+        }
+
+        return ['status' => 'ok', 'bytes' => $writtenNow];
+    }
+
+    protected function renderLiveLine(string $text, bool $newline): void
+    {
+        $isTty = function_exists('stream_isatty') ? @stream_isatty(STDOUT) : false;
+        if ($isTty) {
+            echo "\r\033[K" . $text . ($newline ? PHP_EOL : '');
+        } elseif ($newline) {
+            $this->line($text);
+        }
+    }
+
+    protected function formatBytes(int $bytes): string
+    {
+        if ($bytes < 1024) {
+            return $bytes . ' B';
+        }
+        if ($bytes < 1048576) {
+            return round($bytes / 1024, 1) . ' KB';
+        }
+        if ($bytes < 1073741824) {
+            return round($bytes / 1048576, 1) . ' MB';
+        }
+        return round($bytes / 1073741824, 2) . ' GB';
     }
 
     protected function downloadHlsChildren(string $playlistUrl, string $playlistRelPath, $settings): void
