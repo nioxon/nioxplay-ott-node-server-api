@@ -70,10 +70,17 @@ class SyncFromCloudCommand extends Command
                         continue;
                     }
                     $this->comment("Updating table: {$table} (" . count($rows) . ' rows)...');
+                    $allowedColumns = array_flip(Schema::getColumnListing($table));
                     DB::table($table)->delete();
-                    $chunks = array_chunk(array_map(fn ($r) => (array) $r, $rows), 200);
+                    $filteredRows = array_map(
+                        fn ($r) => array_intersect_key((array) $r, $allowedColumns),
+                        $rows
+                    );
+                    $chunks = array_chunk($filteredRows, 200);
                     foreach ($chunks as $chunk) {
-                        DB::table($table)->insert($chunk);
+                        if (!empty($chunk)) {
+                            DB::table($table)->insert($chunk);
+                        }
                     }
                 }
             });
@@ -167,6 +174,7 @@ class SyncFromCloudCommand extends Command
         if (Schema::hasTable('slider')) {
             foreach (DB::table('slider')->get() as $slider) {
                 if (!empty($slider->slider_image)) $urls[] = $slider->slider_image;
+                if (!empty($slider->slider_image_mobile)) $urls[] = $slider->slider_image_mobile;
             }
         }
 
@@ -366,7 +374,7 @@ class SyncFromCloudCommand extends Command
             'episodes' => ['video_image', 'video_url', 'video_url_480', 'video_url_720', 'video_url_1080', 'download_url', 'subtitle_url1', 'subtitle_url2', 'subtitle_url3'],
             'series' => ['series_poster'],
             'season' => ['season_poster', 'trailer_url'],
-            'slider' => ['slider_image'],
+            'slider' => ['slider_image', 'slider_image_mobile'],
             'language' => ['language_image'],
             'actor_director' => ['ad_image'],
         ];
