@@ -502,7 +502,7 @@ class SyncFromCloudCommand extends Command
                 if (empty($candidates)) {
                     continue;
                 }
-                $state = [
+                $state = (object) [
                     'item' => $item,
                     'candidates' => $candidates,
                     'cand_idx' => 0,
@@ -520,8 +520,7 @@ class SyncFromCloudCommand extends Command
                 $ch = $this->createEasyDownloadHandle($state, $sh);
                 if ($ch) {
                     curl_multi_add_handle($mh, $ch);
-                    $activeHandles[(int) $ch] = ['ch' => $ch, 'state' => &$state];
-                    unset($state);
+                    $activeHandles[(int) $ch] = ['ch' => $ch, 'state' => $state];
                     return true;
                 }
             }
@@ -546,72 +545,71 @@ class SyncFromCloudCommand extends Command
                     continue;
                 }
 
-                $entry = $activeHandles[$key];
-                $state = &$entry['state'];
-                if (is_resource($state['fh'])) {
-                    fclose($state['fh']);
-                    $state['fh'] = null;
+                $state = $activeHandles[$key]['state'];
+                if (is_resource($state->fh)) {
+                    fclose($state->fh);
+                    $state->fh = null;
                 }
 
-                $code = $state['http_code'];
+                $code = $state->http_code;
                 $okTransfer = ($info['result'] === CURLE_OK) && ($code === 200 || $code === 206);
-                $urlTried = $state['candidates'][$state['cand_idx']] ?? '';
+                $urlTried = $state->candidates[$state->cand_idx] ?? '';
 
-                clearstatcache(true, $state['tmp']);
-                $finalSize = file_exists($state['tmp']) ? (int) filesize($state['tmp']) : 0;
-                $expectedTotal = ($state['is_append'] && $state['content_length'] > 0)
-                    ? ($state['existing_bytes'] + $state['content_length'])
-                    : $state['content_length'];
+                clearstatcache(true, $state->tmp);
+                $finalSize = file_exists($state->tmp) ? (int) filesize($state->tmp) : 0;
+                $expectedTotal = ($state->is_append && $state->content_length > 0)
+                    ? ($state->existing_bytes + $state->content_length)
+                    : $state->content_length;
 
-                if ($code === 416 && $state['existing_bytes'] > 0) {
-                    @unlink($state['tmp']);
-                    $state['existing_bytes'] = 0;
+                if ($code === 416 && $state->existing_bytes > 0) {
+                    @unlink($state->tmp);
+                    $state->existing_bytes = 0;
                     $retrySame = true;
                 } else {
                     $retrySame = false;
                 }
 
                 $completeOk = $okTransfer && $finalSize > 0 && ($expectedTotal <= 0 || $finalSize >= $expectedTotal);
-                if ($completeOk && @rename($state['tmp'], $state['target'])) {
+                if ($completeOk && @rename($state->tmp, $state->target)) {
                     unset($activeHandles[$key]);
                     curl_multi_remove_handle($mh, $ch);
                     curl_close($ch);
                     $completedCount++;
-                    $onDone($state['item'], true, false, $state['written'] ?: $finalSize);
+                    $onDone($state->item, true, false, $state->written ?: $finalSize);
                     $attachNext();
                     continue;
                 }
 
                 if (($code === 404 || $code === 403) && str_contains($urlTried, 'cdn.nioxplay.com')) {
-                    $state['saw_cdn_404'] = true;
+                    $state->saw_cdn_404 = true;
                 }
-                if (file_exists($state['tmp']) && filesize($state['tmp']) === 0) {
-                    @unlink($state['tmp']);
+                if (file_exists($state->tmp) && filesize($state->tmp) === 0) {
+                    @unlink($state->tmp);
                 }
 
                 if (!$retrySame) {
-                    $state['cand_idx']++;
+                    $state->cand_idx++;
                 }
 
                 unset($activeHandles[$key]);
                 curl_multi_remove_handle($mh, $ch);
                 curl_close($ch);
 
-                if ($state['cand_idx'] < count($state['candidates'])) {
-                    $state['http_code'] = 0;
-                    $state['content_length'] = 0;
-                    $state['is_append'] = false;
-                    $state['written'] = 0;
+                if ($state->cand_idx < count($state->candidates)) {
+                    $state->http_code = 0;
+                    $state->content_length = 0;
+                    $state->is_append = false;
+                    $state->written = 0;
                     $nextCh = $this->createEasyDownloadHandle($state, $sh);
                     if ($nextCh) {
                         curl_multi_add_handle($mh, $nextCh);
-                        $activeHandles[(int) $nextCh] = ['ch' => $nextCh, 'state' => &$state];
+                        $activeHandles[(int) $nextCh] = ['ch' => $nextCh, 'state' => $state];
                         continue;
                     }
                 }
 
                 $completedCount++;
-                $onDone($state['item'], false, $state['saw_cdn_404'], $state['written']);
+                $onDone($state->item, false, $state->saw_cdn_404, $state->written);
                 $attachNext();
             }
 
@@ -623,13 +621,15 @@ class SyncFromCloudCommand extends Command
                     $st = $entry['state'];
                     $spd = curl_getinfo($entry['ch'], CURLINFO_SPEED_DOWNLOAD);
                     if (is_numeric($spd)) $totalSpeed += (float) $spd;
-                    if ($firstLabel === '') $firstLabel = basename($st['item']['rel']);
+                    if ($firstLabel === '') $firstLabel = basename($st->item['rel']);
                 }
                 $onTick($firstLabel . ' (' . count($activeHandles) . ' active)', $totalSpeed);
             }
 
             if ($running > 0) {
-                curl_multi_select($mh, 0.25);
+                if (curl_multi_select($mh, 0.25) === -1) {
+                    usleep(10000);
+                }
             }
         } while ($running > 0 || !empty($activeHandles));
 
@@ -640,9 +640,9 @@ class SyncFromCloudCommand extends Command
         return $completedCount;
     }
 
-    protected function createEasyDownloadHandle(array &$state, $shareHandle = null)
+    protected function createEasyDownloadHandle(\stdClass $state, $shareHandle = null)
     {
-        $url = $state['candidates'][$state['cand_idx']] ?? '';
+        $url = $state->candidates[$state->cand_idx] ?? '';
         if ($url === '') return null;
         $ch = curl_init($url);
         if ($ch === false) return null;
@@ -664,39 +664,39 @@ class SyncFromCloudCommand extends Command
             CURLOPT_TIMEOUT => 0,
             CURLOPT_LOW_SPEED_LIMIT => 2048,
             CURLOPT_LOW_SPEED_TIME => 45,
-            CURLOPT_HEADERFUNCTION => function ($c, $line) use (&$state) {
+            CURLOPT_HEADERFUNCTION => function ($c, $line) use ($state) {
                 $trimmed = trim($line);
                 if (preg_match('#^HTTP/\S+\s+(\d{3})#i', $trimmed, $m)) {
-                    $state['http_code'] = (int) $m[1];
-                    $state['content_length'] = 0;
-                    if (is_resource($state['fh'])) {
-                        fclose($state['fh']);
-                        $state['fh'] = null;
+                    $state->http_code = (int) $m[1];
+                    $state->content_length = 0;
+                    if (is_resource($state->fh)) {
+                        fclose($state->fh);
+                        $state->fh = null;
                     }
-                    $state['is_append'] = ($state['http_code'] === 206 && $state['existing_bytes'] > 0);
+                    $state->is_append = ($state->http_code === 206 && $state->existing_bytes > 0);
                 } elseif (preg_match('#^Content-Length:\s*(\d+)#i', $trimmed, $m)) {
-                    $state['content_length'] = (int) $m[1];
+                    $state->content_length = (int) $m[1];
                 }
                 return strlen($line);
             },
-            CURLOPT_WRITEFUNCTION => function ($c, $chunk) use (&$state) {
-                if ($state['http_code'] !== 200 && $state['http_code'] !== 206) {
+            CURLOPT_WRITEFUNCTION => function ($c, $chunk) use ($state) {
+                if ($state->http_code !== 200 && $state->http_code !== 206) {
                     return strlen($chunk);
                 }
-                if (!is_resource($state['fh'])) {
-                    $mode = $state['is_append'] ? 'ab' : 'wb';
-                    $state['fh'] = @fopen($state['tmp'], $mode);
-                    if (!is_resource($state['fh'])) return 0;
+                if (!is_resource($state->fh)) {
+                    $mode = $state->is_append ? 'ab' : 'wb';
+                    $state->fh = @fopen($state->tmp, $mode);
+                    if (!is_resource($state->fh)) return 0;
                 }
-                $bytes = fwrite($state['fh'], $chunk);
+                $bytes = fwrite($state->fh, $chunk);
                 if ($bytes === false) return 0;
-                $state['written'] += $bytes;
+                $state->written += $bytes;
                 return $bytes;
             },
         ];
 
-        if ($state['existing_bytes'] > 0) {
-            $opts[CURLOPT_RANGE] = $state['existing_bytes'] . '-';
+        if ($state->existing_bytes > 0) {
+            $opts[CURLOPT_RANGE] = $state->existing_bytes . '-';
         }
         curl_setopt_array($ch, $opts);
         return $ch;
@@ -738,6 +738,20 @@ class SyncFromCloudCommand extends Command
         } elseif ($newline) {
             $this->line($text);
         }
+    }
+
+    protected function formatBytes(int $bytes): string
+    {
+        if ($bytes < 1024) {
+            return $bytes . ' B';
+        }
+        if ($bytes < 1048576) {
+            return round($bytes / 1024, 1) . ' KB';
+        }
+        if ($bytes < 1073741824) {
+            return round($bytes / 1048576, 1) . ' MB';
+        }
+        return round($bytes / 1073741824, 2) . ' GB';
     }
 
     protected function collectMediaUrls(): array
