@@ -17,7 +17,8 @@ class SyncFromCloudCommand extends Command
         {--force : Force sync even if errors occur}
         {--images-only : Sync catalog database and images/posters/subtitles only (skip large video/HLS files)}
         {--videos-only : Sync catalog database and video/HLS files only (skip images/posters/subtitles)}
-        {--videos-first : Download videos/HLS streams before images}';
+        {--videos-first : Download videos/HLS streams before images}
+        {--concurrency=6 : Number of parallel HTTP download streams (1-12)}';
 
     protected $description = 'Synchronize content catalog database and media assets (including CDN & HLS chunks) from cloud server to local server.';
 
@@ -229,21 +230,18 @@ class SyncFromCloudCommand extends Command
             return Command::SUCCESS;
         }
 
+        $concurrency = max(1, min(12, (int) $this->option('concurrency')));
+        $startedAt = microtime(true);
+
         $this->info(sprintf(
-            'Found %d syncable assets (%d images/subtitles, %d videos/HLS). Streaming via CDN first...',
+            'Found %d syncable assets (%d images/subtitles, %d videos/HLS). Starting %dx parallel CDN sync...',
             count($queue),
             count($imageUrls),
-            count($videoUrls)
+            count($videoUrls),
+            $concurrency
         ));
 
-        $startedAt = microtime(true);
-        $total = count($queue);
-        foreach ($queue as $idx => $url) {
-            $this->downloadFile((string) $url, $settings, [
-                'index' => $idx + 1,
-                'total' => $total,
-            ]);
-        }
+        $this->syncQueueInParallel($queue, $settings, $concurrency, $startedAt);
 
         if (function_exists('clear_api_cache')) {
             clear_api_cache();
@@ -269,6 +267,477 @@ class SyncFromCloudCommand extends Command
     {
         $path = strtolower((string) strtok($url, '?'));
         return (bool) preg_match('/\.(mp4|mov|m4v|webm|mkv|avi|ts|m4s|m3u8)$/', $path);
+    }
+
+    protected function syncQueueInParallel(array $queue, $settings, int $concurrency, float $startedAt): void
+    {
+        $bucket = $settings->aws_bucket ?? env('AWS_BUCKET', 'niox-main-bucket');
+        $publicDisk = Storage::disk('public');
+
+        $total = count($queue);
+        $processed = 0;
+        $pendingHttp = [];
+        $hlsPlaylists = [];
+
+        foreach ($queue as $url) {
+            $url = (string) $url;
+            if ($url === '' || isset($this->visitedDownloads[$url])) {
+                $processed++;
+                continue;
+            }
+            $this->visitedDownloads[$url] = true;
+
+            $rel = $this->extractRelativePath($url, $bucket);
+            if (!$rel) {
+                $processed++;
+                continue;
+            }
+
+            if ($publicDisk->exists($rel) && $publicDisk->size($rel) > 0) {
+                $this->stats['cached']++;
+                $processed++;
+                $this->rewriteCatalogReferencesToLocal($url, $rel);
+                if (str_ends_with(strtolower($rel), '.m3u8')) {
+                    $hlsPlaylists[] = ['url' => $url, 'rel' => $rel];
+                }
+                if ($processed === 1 || $processed === $total || ($processed % 20) === 0) {
+                    $this->emitStructuredProgress($processed, $total, basename($rel) . ' (cached)', $startedAt);
+                }
+            } else {
+                $pendingHttp[] = ['url' => $url, 'rel' => $rel];
+            }
+        }
+
+        if (!empty($pendingHttp)) {
+            $completed = $this->runCurlMultiDownloads($pendingHttp, $settings, $concurrency, function ($item, $ok, $notFound, $bytes) use (&$processed, $total, &$hlsPlaylists, $startedAt) {
+                $processed++;
+                if ($ok) {
+                    $this->stats['downloaded']++;
+                    $this->stats['bytes'] += $bytes;
+                    $this->rewriteCatalogReferencesToLocal($item['url'], $item['rel']);
+                    if (str_ends_with(strtolower($item['rel']), '.m3u8')) {
+                        $hlsPlaylists[] = ['url' => $item['url'], 'rel' => $item['rel']];
+                    }
+                    $this->emitStructuredProgress($processed, $total, basename($item['rel']) . ' (' . $this->formatBytes($bytes) . ')', $startedAt, true);
+                } elseif ($notFound) {
+                    $this->stats['missing']++;
+                    $this->emitStructuredProgress($processed, $total, basename($item['rel']) . ' (404 CDN)', $startedAt, false);
+                } else {
+                    // Fallback to single S3 stream if configured
+                    if ($this->tryS3Fallback($item['rel'], $settings)) {
+                        $this->stats['downloaded']++;
+                        $this->rewriteCatalogReferencesToLocal($item['url'], $item['rel']);
+                        if (str_ends_with(strtolower($item['rel']), '.m3u8')) {
+                            $hlsPlaylists[] = ['url' => $item['url'], 'rel' => $item['rel']];
+                        }
+                        $this->emitStructuredProgress($processed, $total, basename($item['rel']) . ' (S3 OK)', $startedAt, true);
+                    } else {
+                        $this->stats['failed']++;
+                        $this->emitStructuredProgress($processed, $total, basename($item['rel']) . ' (FAILED)', $startedAt, true);
+                    }
+                }
+            }, function ($inFlightLabel, $inFlightSpeedBps) use (&$processed, $total, $startedAt) {
+                $this->emitStructuredProgress($processed, $total, $inFlightLabel, $startedAt, false, $inFlightSpeedBps);
+            });
+        }
+
+        // Sync HLS playlists + .ts/.m4s segments in parallel batches
+        if (!empty($hlsPlaylists)) {
+            $this->syncHlsPlaylistsInParallel($hlsPlaylists, $settings, $concurrency, $startedAt);
+        }
+    }
+
+    protected function syncHlsPlaylistsInParallel(array $playlists, $settings, int $concurrency, float $startedAt): void
+    {
+        $publicDisk = Storage::disk('public');
+        $bucket = $settings->aws_bucket ?? env('AWS_BUCKET', 'niox-main-bucket');
+        $segmentQueue = [];
+        $childPlaylists = $playlists;
+        $visitedHls = [];
+
+        while (!empty($childPlaylists)) {
+            $cur = array_shift($childPlaylists);
+            $rel = $cur['rel'];
+            if (isset($visitedHls[$rel])) {
+                continue;
+            }
+            $visitedHls[$rel] = true;
+
+            $content = $publicDisk->exists($rel) ? $publicDisk->get($rel) : '';
+            if (empty($content)) {
+                continue;
+            }
+
+            $cleanUrl = strtok($cur['url'], '?') ?: $cur['url'];
+            $baseUrlDir = str_starts_with($cleanUrl, 'http')
+                ? (rtrim(dirname($cleanUrl), '/') . '/')
+                : (rtrim((string) config('services.cloud_sync.server_url'), '/') . '/storage/' . trim(dirname($rel), './') . '/');
+
+            foreach (preg_split('/\r\n|\r|\n/', $content) as $line) {
+                $trimmed = trim($line);
+                if ($trimmed === '') continue;
+                if (str_starts_with($trimmed, '#')) {
+                    if (preg_match('/URI="([^"]+)"/', $trimmed, $m)) {
+                        $childRef = $m[1];
+                    } else {
+                        continue;
+                    }
+                } else {
+                    $childRef = $trimmed;
+                }
+
+                $childUrl = str_starts_with($childRef, 'http') ? $childRef : ($baseUrlDir . ltrim($childRef, '/'));
+                if (isset($this->visitedDownloads[$childUrl])) continue;
+                $this->visitedDownloads[$childUrl] = true;
+
+                $childRel = $this->extractRelativePath($childUrl, $bucket);
+                if (!$childRel) continue;
+
+                if (str_ends_with(strtolower($childRel), '.m3u8')) {
+                    if (!($publicDisk->exists($childRel) && $publicDisk->size($childRel) > 0)) {
+                        $this->runCurlMultiDownloads([['url' => $childUrl, 'rel' => $childRel]], $settings, 1, function ($item, $ok) {
+                            if ($ok) $this->stats['downloaded']++;
+                        });
+                    } else {
+                        $this->stats['cached']++;
+                    }
+                    $childPlaylists[] = ['url' => $childUrl, 'rel' => $childRel];
+                } else {
+                    if ($publicDisk->exists($childRel) && $publicDisk->size($childRel) > 0) {
+                        $this->stats['cached']++;
+                    } else {
+                        $segmentQueue[] = ['url' => $childUrl, 'rel' => $childRel];
+                    }
+                }
+            }
+        }
+
+        if (empty($segmentQueue)) {
+            return;
+        }
+
+        $segTotal = count($segmentQueue);
+        $segDone = 0;
+        $this->line(sprintf('▶ Streaming %d HLS chunks across %d parallel streams...', $segTotal, $concurrency));
+        $this->runCurlMultiDownloads($segmentQueue, $settings, $concurrency, function ($item, $ok, $notFound, $bytes) use (&$segDone, $segTotal, $startedAt) {
+            $segDone++;
+            if ($ok) {
+                $this->stats['downloaded']++;
+                $this->stats['bytes'] += $bytes;
+            } elseif ($notFound) {
+                $this->stats['missing']++;
+            } else {
+                $this->stats['failed']++;
+            }
+            if ($segDone === 1 || $segDone === $segTotal || ($segDone % 15) === 0) {
+                $this->emitStructuredProgress($segDone, $segTotal, 'HLS: ' . basename($item['rel']), $startedAt, $segDone === $segTotal);
+            }
+        }, function ($inFlightLabel, $inFlightSpeedBps) use (&$segDone, $segTotal, $startedAt) {
+            $this->emitStructuredProgress($segDone, $segTotal, 'HLS: ' . $inFlightLabel, $startedAt, false, $inFlightSpeedBps);
+        });
+    }
+
+    protected function emitStructuredProgress(int $done, int $total, string $label, float $startedAt, bool $always = true, float $instantSpeed = 0.0): void
+    {
+        static $lastEmit = 0.0;
+        $now = microtime(true);
+        if (!$always && ($now - $lastEmit) < 0.35) {
+            return;
+        }
+        $lastEmit = $now;
+
+        $pct = $total > 0 ? min(100, (int) floor(($done / $total) * 100)) : 100;
+        $elapsed = max(0.25, $now - $startedAt);
+        $speedBps = $instantSpeed > 0 ? $instantSpeed : ($this->stats['bytes'] / $elapsed);
+
+        $line = sprintf(
+            '[%d/%d %d%%] %s | speed=%s/s | dl=%d (%s) | cached=%d | fail=%d',
+            $done,
+            $total,
+            $pct,
+            $label,
+            $this->formatBytes((int) $speedBps),
+            $this->stats['downloaded'],
+            $this->formatBytes($this->stats['bytes']),
+            $this->stats['cached'],
+            $this->stats['failed']
+        );
+        $this->renderLiveLine($line, true);
+    }
+
+    protected function runCurlMultiDownloads(array $items, $settings, int $concurrency, callable $onDone, ?callable $onTick = null): int
+    {
+        $publicDisk = Storage::disk('public');
+        $mh = curl_multi_init();
+        if ($mh === false) {
+            return 0;
+        }
+        if (defined('CURLMOPT_MAXCONNECTS')) {
+            curl_multi_setopt($mh, CURLMOPT_MAXCONNECTS, $concurrency * 2);
+        }
+
+        // Reuse DNS cache & SSL sessions across parallel transfers
+        $sh = function_exists('curl_share_init') ? curl_share_init() : null;
+        if ($sh) {
+            curl_share_setopt($sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+            curl_share_setopt($sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+        }
+
+        $queue = array_values($items);
+        $activeHandles = []; // (int)$ch => state array
+        $completedCount = 0;
+        $lastTickEmit = microtime(true);
+
+        $attachNext = function () use (&$queue, &$activeHandles, $mh, $sh, $publicDisk, $settings) {
+            while (!empty($queue)) {
+                $item = array_shift($queue);
+                $targetPath = $publicDisk->path($item['rel']);
+                $dir = dirname($targetPath);
+                if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+                    $this->stats['failed']++;
+                    continue;
+                }
+                $tmpPath = $targetPath . '.part';
+                $candidates = $this->buildHttpCandidates($item['url'], $item['rel'], $settings);
+                if (empty($candidates)) {
+                    continue;
+                }
+                $state = [
+                    'item' => $item,
+                    'candidates' => $candidates,
+                    'cand_idx' => 0,
+                    'target' => $targetPath,
+                    'tmp' => $tmpPath,
+                    'http_code' => 0,
+                    'content_length' => 0,
+                    'fh' => null,
+                    'is_append' => false,
+                    'existing_bytes' => (file_exists($tmpPath) && filesize($tmpPath) > 0) ? (int) filesize($tmpPath) : 0,
+                    'written' => 0,
+                    'saw_cdn_404' => false,
+                    'started' => microtime(true),
+                ];
+                $ch = $this->createEasyDownloadHandle($state, $sh);
+                if ($ch) {
+                    curl_multi_add_handle($mh, $ch);
+                    $activeHandles[(int) $ch] = ['ch' => $ch, 'state' => &$state];
+                    unset($state);
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        for ($i = 0; $i < $concurrency; $i++) {
+            if (!$attachNext()) break;
+        }
+
+        do {
+            do {
+                $mrc = curl_multi_exec($mh, $running);
+            } while ($mrc === CURLM_CALL_MULTI_PERFORM);
+
+            while ($info = curl_multi_info_read($mh)) {
+                $ch = $info['handle'];
+                $key = (int) $ch;
+                if (!isset($activeHandles[$key])) {
+                    curl_multi_remove_handle($mh, $ch);
+                    curl_close($ch);
+                    continue;
+                }
+
+                $entry = $activeHandles[$key];
+                $state = &$entry['state'];
+                if (is_resource($state['fh'])) {
+                    fclose($state['fh']);
+                    $state['fh'] = null;
+                }
+
+                $code = $state['http_code'];
+                $okTransfer = ($info['result'] === CURLE_OK) && ($code === 200 || $code === 206);
+                $urlTried = $state['candidates'][$state['cand_idx']] ?? '';
+
+                clearstatcache(true, $state['tmp']);
+                $finalSize = file_exists($state['tmp']) ? (int) filesize($state['tmp']) : 0;
+                $expectedTotal = ($state['is_append'] && $state['content_length'] > 0)
+                    ? ($state['existing_bytes'] + $state['content_length'])
+                    : $state['content_length'];
+
+                if ($code === 416 && $state['existing_bytes'] > 0) {
+                    @unlink($state['tmp']);
+                    $state['existing_bytes'] = 0;
+                    $retrySame = true;
+                } else {
+                    $retrySame = false;
+                }
+
+                $completeOk = $okTransfer && $finalSize > 0 && ($expectedTotal <= 0 || $finalSize >= $expectedTotal);
+                if ($completeOk && @rename($state['tmp'], $state['target'])) {
+                    unset($activeHandles[$key]);
+                    curl_multi_remove_handle($mh, $ch);
+                    curl_close($ch);
+                    $completedCount++;
+                    $onDone($state['item'], true, false, $state['written'] ?: $finalSize);
+                    $attachNext();
+                    continue;
+                }
+
+                if (($code === 404 || $code === 403) && str_contains($urlTried, 'cdn.nioxplay.com')) {
+                    $state['saw_cdn_404'] = true;
+                }
+                if (file_exists($state['tmp']) && filesize($state['tmp']) === 0) {
+                    @unlink($state['tmp']);
+                }
+
+                if (!$retrySame) {
+                    $state['cand_idx']++;
+                }
+
+                unset($activeHandles[$key]);
+                curl_multi_remove_handle($mh, $ch);
+                curl_close($ch);
+
+                if ($state['cand_idx'] < count($state['candidates'])) {
+                    $state['http_code'] = 0;
+                    $state['content_length'] = 0;
+                    $state['is_append'] = false;
+                    $state['written'] = 0;
+                    $nextCh = $this->createEasyDownloadHandle($state, $sh);
+                    if ($nextCh) {
+                        curl_multi_add_handle($mh, $nextCh);
+                        $activeHandles[(int) $nextCh] = ['ch' => $nextCh, 'state' => &$state];
+                        continue;
+                    }
+                }
+
+                $completedCount++;
+                $onDone($state['item'], false, $state['saw_cdn_404'], $state['written']);
+                $attachNext();
+            }
+
+            if ($onTick && !empty($activeHandles) && (microtime(true) - $lastTickEmit) >= 0.6) {
+                $lastTickEmit = microtime(true);
+                $totalSpeed = 0.0;
+                $firstLabel = '';
+                foreach ($activeHandles as $entry) {
+                    $st = $entry['state'];
+                    $spd = curl_getinfo($entry['ch'], CURLINFO_SPEED_DOWNLOAD);
+                    if (is_numeric($spd)) $totalSpeed += (float) $spd;
+                    if ($firstLabel === '') $firstLabel = basename($st['item']['rel']);
+                }
+                $onTick($firstLabel . ' (' . count($activeHandles) . ' active)', $totalSpeed);
+            }
+
+            if ($running > 0) {
+                curl_multi_select($mh, 0.25);
+            }
+        } while ($running > 0 || !empty($activeHandles));
+
+        curl_multi_close($mh);
+        if ($sh) {
+            curl_share_close($sh);
+        }
+        return $completedCount;
+    }
+
+    protected function createEasyDownloadHandle(array &$state, $shareHandle = null)
+    {
+        $url = $state['candidates'][$state['cand_idx']] ?? '';
+        if ($url === '') return null;
+        $ch = curl_init($url);
+        if ($ch === false) return null;
+
+        if ($shareHandle) {
+            curl_setopt($ch, CURLOPT_SHARE, $shareHandle);
+        }
+        if (defined('CURL_HTTP_VERSION_2TLS')) {
+            curl_setopt($ch, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+        }
+
+        $opts = [
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_MAXREDIRS => 5,
+            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => false,
+            CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
+            CURLOPT_CONNECTTIMEOUT => 12,
+            CURLOPT_TIMEOUT => 0,
+            CURLOPT_LOW_SPEED_LIMIT => 2048,
+            CURLOPT_LOW_SPEED_TIME => 45,
+            CURLOPT_HEADERFUNCTION => function ($c, $line) use (&$state) {
+                $trimmed = trim($line);
+                if (preg_match('#^HTTP/\S+\s+(\d{3})#i', $trimmed, $m)) {
+                    $state['http_code'] = (int) $m[1];
+                    $state['content_length'] = 0;
+                    if (is_resource($state['fh'])) {
+                        fclose($state['fh']);
+                        $state['fh'] = null;
+                    }
+                    $state['is_append'] = ($state['http_code'] === 206 && $state['existing_bytes'] > 0);
+                } elseif (preg_match('#^Content-Length:\s*(\d+)#i', $trimmed, $m)) {
+                    $state['content_length'] = (int) $m[1];
+                }
+                return strlen($line);
+            },
+            CURLOPT_WRITEFUNCTION => function ($c, $chunk) use (&$state) {
+                if ($state['http_code'] !== 200 && $state['http_code'] !== 206) {
+                    return strlen($chunk);
+                }
+                if (!is_resource($state['fh'])) {
+                    $mode = $state['is_append'] ? 'ab' : 'wb';
+                    $state['fh'] = @fopen($state['tmp'], $mode);
+                    if (!is_resource($state['fh'])) return 0;
+                }
+                $bytes = fwrite($state['fh'], $chunk);
+                if ($bytes === false) return 0;
+                $state['written'] += $bytes;
+                return $bytes;
+            },
+        ];
+
+        if ($state['existing_bytes'] > 0) {
+            $opts[CURLOPT_RANGE] = $state['existing_bytes'] . '-';
+        }
+        curl_setopt_array($ch, $opts);
+        return $ch;
+    }
+
+    protected function tryS3Fallback(string $relativePath, $settings): bool
+    {
+        $canTryS3 = (($settings && ($settings->storage_disk ?? '') === 's3') || config('filesystems.disks.s3.key'));
+        if (!$canTryS3) return false;
+        $publicDisk = Storage::disk('public');
+        $targetPath = $publicDisk->path($relativePath);
+        $tmpPath = $targetPath . '.part';
+        try {
+            $s3Stream = Storage::disk('s3')->readStream($relativePath);
+            if (!is_resource($s3Stream)) return false;
+            $out = fopen($tmpPath, 'wb');
+            if (!is_resource($out)) {
+                fclose($s3Stream);
+                return false;
+            }
+            $copied = stream_copy_to_stream($s3Stream, $out);
+            fclose($out);
+            fclose($s3Stream);
+            if (file_exists($tmpPath) && filesize($tmpPath) > 0 && @rename($tmpPath, $targetPath)) {
+                if (is_int($copied)) $this->stats['bytes'] += $copied;
+                return true;
+            }
+        } catch (\Throwable $e) {
+            Log::warning("[CloudSync] S3 fallback failed for {$relativePath}: " . $e->getMessage());
+        }
+        return false;
+    }
+
+    protected function renderLiveLine(string $text, bool $newline): void
+    {
+        $isTty = function_exists('stream_isatty') ? @stream_isatty(STDOUT) : false;
+        if ($isTty) {
+            echo "\r\033[K" . $text . ($newline ? PHP_EOL : '');
+        } elseif ($newline) {
+            $this->line($text);
+        }
     }
 
     protected function collectMediaUrls(): array
@@ -414,317 +883,14 @@ class SyncFromCloudCommand extends Command
         return array_values(array_unique(array_filter($candidates)));
     }
 
-    protected function downloadFile(string $url, $settings, ?array $progressCtx = null): void
-    {
-        if (empty($url) || isset($this->visitedDownloads[$url])) {
-            return;
-        }
-        $this->visitedDownloads[$url] = true;
-
-        $bucket = $settings->aws_bucket ?? env('AWS_BUCKET', 'niox-main-bucket');
-        $relativePath = $this->extractRelativePath($url, $bucket);
-        if (!$relativePath) {
-            return;
-        }
-
-        $publicDisk = Storage::disk('public');
-        $alreadyCached = $publicDisk->exists($relativePath) && $publicDisk->size($relativePath) > 0;
-
-        $label = basename($relativePath);
-        $prefix = $progressCtx
-            ? sprintf('[%d/%d %d%%] ', $progressCtx['index'], $progressCtx['total'], (int) floor(($progressCtx['index'] / max(1, $progressCtx['total'])) * 100))
-            : '  [HLS] ';
-
-        if ($alreadyCached) {
-            $this->stats['cached']++;
-            if ($progressCtx) {
-                $this->renderLiveLine($prefix . $label . ' (cached)', false);
-            }
-        } else {
-            $streamed = false;
-            $sawCdn404 = false;
-            $targetPath = $publicDisk->path($relativePath);
-            $dir = dirname($targetPath);
-            if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
-                $this->stats['failed']++;
-                $this->error("Cannot create directory: {$dir}");
-                return;
-            }
-            $tmpPath = $targetPath . '.part';
-
-            // 1. Try fast Cloudflare CDN / HTTP streaming first (supports HTTP Range resume & live progress)
-            $candidates = $this->buildHttpCandidates($url, $relativePath, $settings);
-            foreach ($candidates as $candidateUrl) {
-                if ($progressCtx) {
-                    $this->renderLiveLine($prefix . $label . ' ... connecting', false);
-                }
-                $result = $this->streamHttpToFile($candidateUrl, $tmpPath, $prefix . $label);
-                if ($result['status'] === 'ok') {
-                    $streamed = true;
-                    $this->stats['bytes'] += $result['bytes'];
-                    break;
-                }
-                if ($result['status'] === 'not_found') {
-                    if (str_contains($candidateUrl, 'cdn.nioxplay.com')) {
-                        $sawCdn404 = true;
-                    }
-                    continue;
-                }
-            }
-
-            // 2. Fallback to S3/Backblaze B2 stream only if HTTP failed (or CDN isn't backing this bucket)
-            $canTryS3 = !$streamed && !$sawCdn404 && (($settings && ($settings->storage_disk ?? '') === 's3') || config('filesystems.disks.s3.key'));
-            if ($canTryS3) {
-                try {
-                    $s3Stream = Storage::disk('s3')->readStream($relativePath);
-                    if (is_resource($s3Stream)) {
-                        $out = fopen($tmpPath, 'wb');
-                        if (is_resource($out)) {
-                            $copied = stream_copy_to_stream($s3Stream, $out);
-                            fclose($out);
-                            $streamed = file_exists($tmpPath) && filesize($tmpPath) > 0;
-                            if ($streamed && is_int($copied)) {
-                                $this->stats['bytes'] += $copied;
-                            }
-                        }
-                        fclose($s3Stream);
-                    }
-                } catch (\Throwable $e) {
-                    if (file_exists($tmpPath) && filesize($tmpPath) === 0) {
-                        @unlink($tmpPath);
-                    }
-                    Log::warning("[CloudSync] S3 fallback failed for {$relativePath}: " . $e->getMessage());
-                }
-            }
-
-            if ($streamed && file_exists($tmpPath) && filesize($tmpPath) > 0) {
-                if (!@rename($tmpPath, $targetPath)) {
-                    $this->stats['failed']++;
-                    $this->error("Failed moving {$tmpPath} -> {$targetPath}");
-                    return;
-                }
-                $alreadyCached = true;
-                $this->stats['downloaded']++;
-                if ($progressCtx) {
-                    $this->renderLiveLine($prefix . $label . ' -> OK (' . $this->formatBytes((int) filesize($targetPath)) . ')', true);
-                }
-            } else {
-                if ($sawCdn404 && !$canTryS3) {
-                    $this->stats['missing']++;
-                    if ($progressCtx) {
-                        $this->renderLiveLine($prefix . $label . ' -> 404 (not on CDN)', false);
-                    }
-                } else {
-                    $this->stats['failed']++;
-                    if ($progressCtx) {
-                        $this->renderLiveLine($prefix . $label . ' -> FAILED (will retry next sync)', true);
-                    }
-                }
-            }
-        }
-
-        if ($alreadyCached) {
-            $this->rewriteCatalogReferencesToLocal($url, $relativePath);
-
-            // Recursively sync HLS child playlists & .ts / .m4s segments for offline playback
-            if (str_ends_with(strtolower($relativePath), '.m3u8')) {
-                $this->downloadHlsChildren($url, $relativePath, $settings);
-            }
-        }
-    }
-
-    protected function streamHttpToFile(string $downloadUrl, string $tmpPath, string $label): array
-    {
-        $existingBytes = (file_exists($tmpPath) && filesize($tmpPath) > 0) ? (int) filesize($tmpPath) : 0;
-
-        $ch = curl_init($downloadUrl);
-        if ($ch === false) {
-            return ['status' => 'error', 'bytes' => 0];
-        }
-
-        $httpCode = 0;
-        $contentLength = 0;
-        $fh = null;
-        $isAppend = false;
-        $writtenNow = 0;
-        $startTick = microtime(true);
-        $lastPrint = $startTick;
-
-        $curlOpts = [
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_MAXREDIRS => 5,
-            CURLOPT_SSL_VERIFYPEER => false,
-            CURLOPT_SSL_VERIFYHOST => false,
-            CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
-            CURLOPT_CONNECTTIMEOUT => 15,
-            CURLOPT_TIMEOUT => 0,
-            CURLOPT_LOW_SPEED_LIMIT => 1024,
-            CURLOPT_LOW_SPEED_TIME => 60,
-            CURLOPT_NOPROGRESS => false,
-            CURLOPT_HEADERFUNCTION => function ($chHandle, $headerLine) use (&$httpCode, &$contentLength, &$fh, &$isAppend, $existingBytes) {
-                $trimmed = trim($headerLine);
-                if (preg_match('#^HTTP/\S+\s+(\d{3})#i', $trimmed, $m)) {
-                    $httpCode = (int) $m[1];
-                    $contentLength = 0;
-                    // Reset file handle if following a 3xx redirect
-                    if (is_resource($fh)) {
-                        fclose($fh);
-                        $fh = null;
-                    }
-                    $isAppend = ($httpCode === 206 && $existingBytes > 0);
-                } elseif (preg_match('#^Content-Length:\s*(\d+)#i', $trimmed, $m)) {
-                    $contentLength = (int) $m[1];
-                }
-                return strlen($headerLine);
-            },
-            CURLOPT_WRITEFUNCTION => function ($chHandle, $chunk) use (&$httpCode, &$fh, &$isAppend, &$writtenNow, $tmpPath) {
-                if ($httpCode !== 200 && $httpCode !== 206) {
-                    return strlen($chunk);
-                }
-                if (!is_resource($fh)) {
-                    $mode = $isAppend ? 'ab' : 'wb';
-                    $fh = @fopen($tmpPath, $mode);
-                    if (!is_resource($fh)) {
-                        return 0;
-                    }
-                }
-                $bytes = fwrite($fh, $chunk);
-                if ($bytes === false) {
-                    return 0;
-                }
-                $writtenNow += $bytes;
-                return $bytes;
-            },
-            CURLOPT_PROGRESSFUNCTION => function ($chHandle, $dlTotal, $dlNow) use (&$httpCode, &$isAppend, &$lastPrint, $existingBytes, $startTick, $label) {
-                if ($httpCode !== 200 && $httpCode !== 206) {
-                    return 0;
-                }
-                $now = microtime(true);
-                if (($now - $lastPrint) < 1.0) {
-                    return 0;
-                }
-                $lastPrint = $now;
-                $currentTotal = $isAppend ? ($existingBytes + (int) $dlNow) : (int) $dlNow;
-                $totalExpected = ($isAppend && $dlTotal > 0) ? ($existingBytes + (int) $dlTotal) : (int) $dlTotal;
-                $speed = $dlNow / max(0.1, $now - $startTick);
-                $pct = $totalExpected > 0 ? sprintf(' (%d%%)', min(100, (int) floor(($currentTotal / $totalExpected) * 100))) : '';
-                $sizeStr = $totalExpected > 0
-                    ? ($this->formatBytes($currentTotal) . ' / ' . $this->formatBytes($totalExpected))
-                    : $this->formatBytes($currentTotal);
-                $this->renderLiveLine(sprintf('%s ... %s%s [%s/s]', $label, $sizeStr, $pct, $this->formatBytes((int) $speed)), false);
-                return 0;
-            },
-        ];
-
-        if ($existingBytes > 0) {
-            $curlOpts[CURLOPT_RANGE] = "{$existingBytes}-";
-        }
-
-        curl_setopt_array($ch, $curlOpts);
-        $ok = curl_exec($ch);
-        $curlErr = curl_error($ch);
-        curl_close($ch);
-
-        if (is_resource($fh)) {
-            fclose($fh);
-        }
-
-        // If existing .part is already >= remote size, restart cleanly from byte 0
-        if ($httpCode === 416 && $existingBytes > 0) {
-            @unlink($tmpPath);
-            return $this->streamHttpToFile($downloadUrl, $tmpPath, $label);
-        }
-
-        if ($httpCode === 404 || $httpCode === 403) {
-            if (file_exists($tmpPath) && filesize($tmpPath) === 0) {
-                @unlink($tmpPath);
-            }
-            return ['status' => 'not_found', 'bytes' => 0];
-        }
-
-        if (!$ok || ($httpCode !== 200 && $httpCode !== 206)) {
-            if ($curlErr !== '') {
-                Log::warning("[CloudSync] cURL error for {$downloadUrl}: {$curlErr}");
-            }
-            if (file_exists($tmpPath) && filesize($tmpPath) === 0) {
-                @unlink($tmpPath);
-            }
-            return ['status' => 'error', 'bytes' => $writtenNow];
-        }
-
-        clearstatcache(true, $tmpPath);
-        $totalExpected = ($isAppend && $contentLength > 0) ? ($existingBytes + $contentLength) : $contentLength;
-        $finalSize = file_exists($tmpPath) ? (int) filesize($tmpPath) : 0;
-        if ($finalSize <= 0 || ($totalExpected > 0 && $finalSize < $totalExpected)) {
-            return ['status' => 'error', 'bytes' => $writtenNow];
-        }
-
-        return ['status' => 'ok', 'bytes' => $writtenNow];
-    }
-
-    protected function renderLiveLine(string $text, bool $newline): void
-    {
-        $isTty = function_exists('stream_isatty') ? @stream_isatty(STDOUT) : false;
-        if ($isTty) {
-            echo "\r\033[K" . $text . ($newline ? PHP_EOL : '');
-        } elseif ($newline) {
-            $this->line($text);
-        }
-    }
-
-    protected function formatBytes(int $bytes): string
-    {
-        if ($bytes < 1024) {
-            return $bytes . ' B';
-        }
-        if ($bytes < 1048576) {
-            return round($bytes / 1024, 1) . ' KB';
-        }
-        if ($bytes < 1073741824) {
-            return round($bytes / 1048576, 1) . ' MB';
-        }
-        return round($bytes / 1073741824, 2) . ' GB';
-    }
-
-    protected function downloadHlsChildren(string $playlistUrl, string $playlistRelPath, $settings): void
-    {
-        $publicDisk = Storage::disk('public');
-        $content = $publicDisk->get($playlistRelPath);
-        if (empty($content)) {
-            return;
-        }
-
-        $cleanPlaylistUrl = strtok($playlistUrl, '?') ?: $playlistUrl;
-        $baseUrlDir = str_starts_with($cleanPlaylistUrl, 'http')
-            ? (rtrim(dirname($cleanPlaylistUrl), '/') . '/')
-            : (rtrim((string) config('services.cloud_sync.server_url'), '/') . '/storage/' . trim(dirname($playlistRelPath), './') . '/');
-
-        foreach (preg_split('/\r\n|\r|\n/', $content) as $line) {
-            $trimmed = trim($line);
-            if ($trimmed === '') {
-                continue;
-            }
-
-            // Capture URI="..." inside #EXT-X-MEDIA or #EXT-X-KEY tags
-            if (str_starts_with($trimmed, '#')) {
-                if (preg_match('/URI="([^"]+)"/', $trimmed, $m)) {
-                    $childRef = $m[1];
-                } else {
-                    continue;
-                }
-            } else {
-                $childRef = $trimmed;
-            }
-
-            $childUrl = str_starts_with($childRef, 'http') ? $childRef : ($baseUrlDir . ltrim($childRef, '/'));
-            $this->downloadFile($childUrl, $settings);
-        }
-    }
-
     protected function rewriteCatalogReferencesToLocal(string $originalUrl, string $relativePath): void
     {
         $localWebPath = 'storage/' . ltrim($relativePath, '/');
+        if ($originalUrl === $localWebPath || $originalUrl === '/' . $localWebPath) {
+            return;
+        }
 
+        static $tableColsCache = [];
         $tableFields = [
             'movie_videos' => ['video_image_thumb', 'video_image', 'trailer_url', 'video_url', 'video_url_480', 'video_url_720', 'video_url_1080', 'download_url', 'subtitle_url1', 'subtitle_url2', 'subtitle_url3'],
             'episodes' => ['video_image', 'video_url', 'video_url_480', 'video_url_720', 'video_url_1080', 'download_url', 'subtitle_url1', 'subtitle_url2', 'subtitle_url3'],
@@ -736,8 +902,13 @@ class SyncFromCloudCommand extends Command
         ];
 
         foreach ($tableFields as $table => $fields) {
-            if (!Schema::hasTable($table)) continue;
-            $existingCols = array_flip(Schema::getColumnListing($table));
+            if (!isset($tableColsCache[$table])) {
+                $tableColsCache[$table] = Schema::hasTable($table)
+                    ? array_flip(Schema::getColumnListing($table))
+                    : false;
+            }
+            $existingCols = $tableColsCache[$table];
+            if ($existingCols === false) continue;
             foreach ($fields as $field) {
                 if (!isset($existingCols[$field])) continue;
                 DB::table($table)->where($field, $originalUrl)->update([$field => $localWebPath]);
