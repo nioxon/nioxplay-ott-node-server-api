@@ -462,7 +462,7 @@ class SyncFromCloudCommand extends Command
             $this->stats['cached'],
             $this->stats['failed']
         );
-        $this->renderLiveLine($line, true);
+        $this->renderLiveLine($line, $always);
     }
 
     protected function runCurlMultiDownloads(array $items, $settings, int $concurrency, callable $onDone, ?callable $onTick = null): int
@@ -800,17 +800,18 @@ class SyncFromCloudCommand extends Command
             }
         }
 
-        if (Schema::hasTable('actor_director')) {
-            foreach (DB::table('actor_director')->get() as $actor) {
-                if (!empty($actor->ad_image)) $urls[] = $actor->ad_image;
-            }
-        }
-
         if (Schema::hasTable('creator_contents')) {
             foreach (DB::table('creator_contents')->get() as $c) {
                 foreach (['video_url', 'trailer_url', 'thumbnail', 'thumbnail_url', 'poster_url'] as $field) {
                     if (!empty($c->$field)) $urls[] = $c->$field;
                 }
+            }
+        }
+
+        // Collect cast/crew avatars last so core movies, posters, sliders, and shows sync first
+        if (Schema::hasTable('actor_director')) {
+            foreach (DB::table('actor_director')->get() as $actor) {
+                if (!empty($actor->ad_image)) $urls[] = $actor->ad_image;
             }
         }
 
@@ -883,12 +884,15 @@ class SyncFromCloudCommand extends Command
                 $candidates[] = $cdnBase . '/' . $relativePath;
             }
             $candidates[] = $url;
+            if ($serverUrl !== '') {
+                $candidates[] = $serverUrl . '/' . $relativePath;
+                $candidates[] = $serverUrl . '/storage/' . $relativePath;
+            }
         } else {
             if ($cdnBase !== '') {
                 $candidates[] = $cdnBase . '/' . $relativePath;
             }
-            $usingCloudS3 = $settings && ($settings->storage_disk ?? '') === 's3';
-            if ($serverUrl !== '' && (!$usingCloudS3 || $cdnBase === '')) {
+            if ($serverUrl !== '') {
                 $candidates[] = $serverUrl . '/' . $relativePath;
                 $candidates[] = $serverUrl . '/storage/' . $relativePath;
             }
