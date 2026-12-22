@@ -31,6 +31,7 @@ class ResumableMediaDownloader
                 'filesystems.disks.s3.endpoint' => $settings->aws_endpoint ?: config('filesystems.disks.s3.endpoint'),
                 'filesystems.disks.s3.use_path_style_endpoint' => (bool) ($settings->aws_use_path_style_endpoint ?? true),
             ]);
+            Storage::forgetDisk('s3');
         }
     }
 
@@ -264,7 +265,7 @@ class ResumableMediaDownloader
     public function downloadWithFallbacks(string $url, string $rel, string $targetPath, $settings, ?MediaSyncTask $task = null): array
     {
         $candidates = $this->buildHttpCandidates($url, $rel, $settings);
-        $lastErr = 'No valid HTTP candidates';
+        $attemptsLog = [];
         $all404 = true;
 
         foreach ($candidates as $candidateUrl) {
@@ -275,7 +276,8 @@ class ResumableMediaDownloader
             if (!in_array($res['http_code'], [404, 403], true)) {
                 $all404 = false;
             }
-            $lastErr = "HTTP {$res['http_code']}: " . ($res['error'] ?? $candidateUrl);
+            $host = parse_url($candidateUrl, PHP_URL_HOST) ?: 'http';
+            $attemptsLog[] = "{$host}:{$res['http_code']}";
         }
 
         // Try authenticated S3/Backblaze B2 stream fallback whenever S3 credentials exist
@@ -286,11 +288,14 @@ class ResumableMediaDownloader
                 return ['ok' => true, 'all_404' => false, 'bytes' => $s3Ok['bytes']];
             }
             if (!empty($s3Ok['error'])) {
-                $lastErr = $s3Ok['error'];
+                $attemptsLog[] = $s3Ok['error'];
             }
         }
 
-        return ['ok' => false, 'all_404' => $all404, 'error' => $lastErr];
+        $summaryErr = !empty($attemptsLog)
+            ? (implode(' | ', $attemptsLog) . " (path: {$rel})")
+            : "No downloadable origin for {$rel}";
+        return ['ok' => false, 'all_404' => $all404, 'error' => $summaryErr];
     }
 
     /**
