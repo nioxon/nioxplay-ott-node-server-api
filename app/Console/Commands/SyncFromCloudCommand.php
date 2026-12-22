@@ -16,6 +16,7 @@ class SyncFromCloudCommand extends Command
     protected $signature = 'ott:sync-cloud
         {--force : Force sync even if errors occur}
         {--images-only : Sync catalog database and images/posters/subtitles only (skip large video/HLS files)}
+        {--videos-only : Sync catalog database and video/HLS files only (skip images/posters/subtitles)}
         {--videos-first : Download videos/HLS streams before images}';
 
     protected $description = 'Synchronize content catalog database and media assets (including CDN & HLS chunks) from cloud server to local server.';
@@ -208,8 +209,15 @@ class SyncFromCloudCommand extends Command
             }
         }
 
+        if ($this->option('images-only') && $this->option('videos-only')) {
+            $this->error('Cannot combine --images-only and --videos-only.');
+            return Command::FAILURE;
+        }
+
         if ($this->option('images-only')) {
             $videoUrls = [];
+        } elseif ($this->option('videos-only')) {
+            $imageUrls = [];
         }
 
         $queue = $this->option('videos-first')
