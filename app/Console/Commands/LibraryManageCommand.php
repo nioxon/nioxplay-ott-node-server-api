@@ -2,7 +2,9 @@
 
 namespace App\Console\Commands;
 
+use App\Jobs\SyncMediaFileJob;
 use App\Models\Creative;
+use App\Models\MediaSyncTask;
 use App\Services\MediaDownloadService;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
@@ -12,14 +14,14 @@ use Illuminate\Support\Facades\Storage;
 class LibraryManageCommand extends Command
 {
     protected $signature = 'ott:library
-        {action : list|fetch|delete-local}
+        {action : list|fetch|delete-local|queue-status|retry-failed|pause-queue}
         {--type=all : all|movies|series|masala|ads|movie|episode|ad}
         {--id= : Target item ID for fetch or delete-local}
         {--missing : Fetch all missing items in the selected --type category}
         {--search= : Filter items by title or filename}
         {--status=all : all|downloaded|missing}';
 
-    protected $description = 'Inspect, fetch from cloud, or manage local offline media files across Movies, Web-Series, Masala Shorts, and Ads.';
+    protected $description = 'Inspect, queue background downloads for, or manage local offline media files across Movies, Web-Series, Masala Shorts, and Ads.';
 
     public function handle(): int
     {
@@ -32,6 +34,15 @@ class LibraryManageCommand extends Command
         }
         if ($action === 'delete-local') {
             return $this->handleDeleteLocal();
+        }
+        if ($action === 'queue-status') {
+            return $this->handleQueueStatus();
+        }
+        if ($action === 'retry-failed') {
+            return $this->handleRetryFailed();
+        }
+        if ($action === 'pause-queue') {
+            return $this->handlePauseQueue();
         }
 
         $this->line(json_encode(['ok' => false, 'error' => "Unsupported action: {$action}"]));
@@ -330,6 +341,69 @@ class LibraryManageCommand extends Command
             return Command::FAILURE;
         }
 
+        // Prefer durable Laravel Queue + ResumableMediaDownloader jobs whenever media_sync_tasks table exists
+        if (Schema::hasTable('media_sync_tasks')) {
+            $syncCmd = new SyncFromCloudCommand();
+            $settings = Schema::hasTable('settings') ? DB::table('settings')->first() : null;
+            $bucket = $settings->aws_bucket ?? env('AWS_BUCKET', 'niox-main-bucket');
+            $queued = 0;
+
+            foreach ($urlsToSync as $u) {
+                $rel = $syncCmd->extractRelativePath((string) $u, $bucket);
+                if (!$rel) continue;
+                $task = MediaSyncTask::updateOrCreate(
+                    ['relative_path' => $rel, 'entity_type' => $type],
+                    [
+                        'category' => in_array($type, ['movie', 'movies'], true) ? 'movies' : (in_array($type, ['episode', 'series'], true) ? 'series' : 'masala'),
+                        'entity_id' => $id ?: null,
+                        'title' => basename($rel),
+                        'source_url' => (string) $u,
+                        'status' => 'pending',
+                        'priority' => 15,
+                        'attempts' => 0,
+                        'bytes_downloaded' => 0,
+                        'total_bytes' => 0,
+                        'speed_bps' => 0,
+                        'progress_pct' => 0,
+                        'last_error' => null,
+                        'started_at' => null,
+                        'completed_at' => null,
+                    ]
+                );
+                SyncMediaFileJob::dispatch($task->id);
+                $queued++;
+            }
+
+            foreach ($adsToSync as $cr) {
+                $task = MediaSyncTask::updateOrCreate(
+                    ['relative_path' => 'ads/ad_' . $cr->id, 'entity_type' => 'ad'],
+                    [
+                        'category' => 'ads',
+                        'entity_id' => (int) $cr->id,
+                        'title' => "Ad Creative #{$cr->id}",
+                        'source_url' => (string) $cr->file_url,
+                        'status' => 'pending',
+                        'priority' => 10,
+                        'attempts' => 0,
+                        'bytes_downloaded' => 0,
+                        'total_bytes' => 0,
+                        'speed_bps' => 0,
+                        'progress_pct' => 0,
+                        'last_error' => null,
+                    ]
+                );
+                SyncMediaFileJob::dispatch($task->id);
+                $queued++;
+            }
+
+            if ($queued > 0) {
+                $syncCmd->ensureMediaWorkerRunning();
+            }
+
+            $this->info("Sync Summary: Queued={$queued} job(s) on media-sync worker | Downloaded=0 (0 B) | Cached=0 | Missing=0 | Failed=0");
+            return Command::SUCCESS;
+        }
+
         $stats = ['downloaded' => 0, 'cached' => 0, 'missing' => 0, 'failed' => 0, 'bytes' => 0];
         if (!empty($urlsToSync)) {
             $syncCmd = new SyncFromCloudCommand();
@@ -462,6 +536,125 @@ class LibraryManageCommand extends Command
             'freed_bytes' => $freed,
             'freed_human' => $this->formatBytes($freed),
             'message' => 'Deleted local file (' . $this->formatBytes($freed) . ' freed). Metadata preserved as Cloud Only.',
+        ]));
+        return Command::SUCCESS;
+    }
+
+    protected function handleQueueStatus(): int
+    {
+        if (!Schema::hasTable('media_sync_tasks')) {
+            $this->line(json_encode([
+                'ok' => true,
+                'table_ready' => false,
+                'counts' => ['pending' => 0, 'downloading' => 0, 'completed' => 0, 'failed' => 0, 'missing_404' => 0, 'paused' => 0],
+                'active_jobs' => [],
+                'recent_jobs' => [],
+                'worker_active' => false,
+            ]));
+            return Command::SUCCESS;
+        }
+
+        $rows = DB::table('media_sync_tasks')
+            ->select('status', DB::raw('COUNT(*) as cnt'), DB::raw('COALESCE(SUM(bytes_downloaded),0) as dl_sum'), DB::raw('COALESCE(SUM(total_bytes),0) as tot_sum'))
+            ->groupBy('status')
+            ->get();
+
+        $counts = ['pending' => 0, 'downloading' => 0, 'completed' => 0, 'failed' => 0, 'missing_404' => 0, 'paused' => 0];
+        $bytesDone = 0;
+        $bytesTotal = 0;
+        foreach ($rows as $r) {
+            if (isset($counts[$r->status])) {
+                $counts[$r->status] = (int) $r->cnt;
+            }
+            $bytesDone += (int) $r->dl_sum;
+            $bytesTotal += (int) $r->tot_sum;
+        }
+
+        $active = MediaSyncTask::where('status', 'downloading')
+            ->orderByDesc('updated_at')
+            ->limit(8)
+            ->get()
+            ->map(fn ($t) => [
+                'id' => $t->id,
+                'title' => $t->title ?: basename($t->relative_path),
+                'category' => $t->category,
+                'progress_pct' => $t->progress_pct,
+                'bytes_human' => $this->formatBytes((int) $t->bytes_downloaded),
+                'total_human' => $t->total_bytes > 0 ? $this->formatBytes((int) $t->total_bytes) : '--',
+                'speed_human' => $this->formatBytes((int) $t->speed_bps) . '/s',
+            ])->values();
+
+        $totalSpeed = (int) MediaSyncTask::where('status', 'downloading')->sum('speed_bps');
+
+        $recent = MediaSyncTask::orderByDesc('updated_at')
+            ->limit(18)
+            ->get()
+            ->map(fn ($t) => [
+                'id' => $t->id,
+                'title' => $t->title ?: basename($t->relative_path),
+                'category' => $t->category,
+                'status' => $t->status,
+                'attempts' => $t->attempts,
+                'progress_pct' => $t->progress_pct,
+                'bytes_human' => $this->formatBytes((int) $t->bytes_downloaded),
+                'last_error' => $t->last_error,
+                'updated_at' => $t->updated_at ? $t->updated_at->diffForHumans() : '',
+            ])->values();
+
+        $workerPid = trim((string) @shell_exec('pgrep -f "queue=media-sync" 2>/dev/null'));
+
+        $this->line(json_encode([
+            'ok' => true,
+            'table_ready' => true,
+            'worker_active' => $workerPid !== '',
+            'counts' => $counts,
+            'total_speed_bps' => $totalSpeed,
+            'total_speed_human' => $this->formatBytes($totalSpeed) . '/s',
+            'bytes_downloaded_human' => $this->formatBytes($bytesDone),
+            'bytes_total_human' => $this->formatBytes($bytesTotal),
+            'active_jobs' => $active,
+            'recent_jobs' => $recent,
+        ]));
+        return Command::SUCCESS;
+    }
+
+    protected function handleRetryFailed(): int
+    {
+        if (!Schema::hasTable('media_sync_tasks')) {
+            $this->line(json_encode(['ok' => false, 'error' => 'Run migrations first (media_sync_tasks missing).']));
+            return Command::FAILURE;
+        }
+        $tasks = MediaSyncTask::whereIn('status', ['failed', 'paused', 'missing_404'])->get();
+        foreach ($tasks as $t) {
+            $t->update([
+                'status' => 'pending',
+                'attempts' => 0,
+                'speed_bps' => 0,
+                'last_error' => null,
+            ]);
+            SyncMediaFileJob::dispatch($t->id);
+        }
+        if ($tasks->count() > 0) {
+            (new SyncFromCloudCommand())->ensureMediaWorkerRunning();
+        }
+        $this->line(json_encode(['ok' => true, 'requeued' => $tasks->count(), 'message' => "Re-queued {$tasks->count()} media jobs onto media-sync worker."]));
+        return Command::SUCCESS;
+    }
+
+    protected function handlePauseQueue(): int
+    {
+        if (!Schema::hasTable('media_sync_tasks')) {
+            $this->line(json_encode(['ok' => true, 'paused' => 0, 'message' => 'Nothing queued.']));
+            return Command::SUCCESS;
+        }
+        $affected = MediaSyncTask::whereIn('status', ['pending', 'downloading'])->update([
+            'status' => 'paused',
+            'speed_bps' => 0,
+        ]);
+        $this->line(json_encode([
+            'ok' => true,
+            'paused' => $affected,
+            'message' => "Paused {$affected} job(s). Partial .part downloads are kept safe on disk for instant resume.",
         ]));
         return Command::SUCCESS;
     }

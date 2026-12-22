@@ -2,6 +2,8 @@
 
 namespace App\Console\Commands;
 
+use App\Jobs\SyncMediaFileJob;
+use App\Models\MediaSyncTask;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
@@ -18,6 +20,7 @@ class SyncFromCloudCommand extends Command
         {--images-only : Sync catalog database and images/posters/subtitles only (skip large video/HLS files)}
         {--videos-only : Sync catalog database and video/HLS files only (skip images/posters/subtitles)}
         {--videos-first : Download videos/HLS streams before images}
+        {--inline : Download sequentially/inline instead of dispatching Laravel Queue jobs}
         {--concurrency=6 : Number of parallel HTTP download streams (1-12)}';
 
     protected $description = 'Synchronize content catalog database and media assets (including CDN & HLS chunks) from cloud server to local server.';
@@ -233,6 +236,10 @@ class SyncFromCloudCommand extends Command
         $concurrency = max(1, min(12, (int) $this->option('concurrency')));
         $startedAt = microtime(true);
 
+        if (!$this->option('inline') && Schema::hasTable('media_sync_tasks')) {
+            return $this->dispatchQueueJobs($settings, $bucket, (bool) $this->option('images-only'), (bool) $this->option('videos-only'), $startedAt);
+        }
+
         $this->info(sprintf(
             'Found %d syncable assets (%d images/subtitles, %d videos/HLS). Starting %dx parallel CDN sync...',
             count($queue),
@@ -261,6 +268,182 @@ class SyncFromCloudCommand extends Command
         $this->info('OTT Catalog & Media Sync Completed Successfully!');
 
         return Command::SUCCESS;
+    }
+
+    protected function dispatchQueueJobs($settings, ?string $bucket, bool $imagesOnly, bool $videosOnly, float $startedAt): int
+    {
+        $batchId = (string) \Illuminate\Support\Str::uuid();
+        $publicDisk = Storage::disk('public');
+        $descriptors = $this->collectRichMediaDescriptors($settings, $bucket);
+
+        $queued = 0;
+        $cached = 0;
+        $alreadyActive = 0;
+
+        foreach ($descriptors as $desc) {
+            $isVid = $this->isVideoOrPlaylistUrl($desc['url']);
+            if ($imagesOnly && $isVid) continue;
+            if ($videosOnly && !$isVid) continue;
+
+            $rel = $desc['rel'];
+            if (!$rel) continue;
+
+            if ($desc['entity_type'] !== 'ad' && $publicDisk->exists($rel) && $publicDisk->size($rel) > 0) {
+                $cached++;
+                $this->rewriteCatalogReferencesToLocal($desc['url'], $rel);
+                continue;
+            }
+
+            $existing = MediaSyncTask::where('entity_type', $desc['entity_type'])
+                ->where('relative_path', $rel)
+                ->first();
+
+            if ($existing && in_array($existing->status, ['pending', 'downloading'], true)) {
+                $alreadyActive++;
+                continue;
+            }
+
+            $task = MediaSyncTask::updateOrCreate(
+                ['relative_path' => $rel, 'entity_type' => $desc['entity_type']],
+                [
+                    'batch_id' => $batchId,
+                    'category' => $desc['category'],
+                    'entity_id' => $desc['entity_id'],
+                    'title' => mb_substr($desc['title'], 0, 250),
+                    'source_url' => $desc['url'],
+                    'status' => 'pending',
+                    'priority' => $desc['priority'],
+                    'attempts' => 0,
+                    'bytes_downloaded' => 0,
+                    'total_bytes' => 0,
+                    'speed_bps' => 0,
+                    'progress_pct' => 0,
+                    'last_error' => null,
+                    'started_at' => null,
+                    'completed_at' => null,
+                ]
+            );
+
+            SyncMediaFileJob::dispatch($task->id);
+            $queued++;
+        }
+
+        if ($queued > 0) {
+            $this->ensureMediaWorkerRunning();
+        }
+
+        if (function_exists('clear_api_cache')) {
+            clear_api_cache();
+        }
+
+        $elapsed = round(microtime(true) - $startedAt, 1);
+        $this->info(sprintf(
+            'Sync Summary (%ss): Queued=%d jobs (%s) | Cached=%d | AlreadyQueued=%d | Missing=0 | Failed=0',
+            $elapsed,
+            $queued,
+            'media-sync worker',
+            $cached,
+            $alreadyActive
+        ));
+        $this->info('Background Laravel Queue workers (SyncMediaFileJob) are now downloading with HTTP Range resume.');
+        return Command::SUCCESS;
+    }
+
+    public function ensureMediaWorkerRunning(): void
+    {
+        $running = trim((string) @shell_exec('pgrep -f "queue=media-sync" 2>/dev/null'));
+        if ($running !== '') {
+            return;
+        }
+        $conn = config('queue.default') === 'redis' ? 'redis-media' : 'database-media';
+        $artisan = base_path('artisan');
+        $log = storage_path('logs/media-worker.log');
+        $cmd = sprintf(
+            'nohup php %s queue:work %s --queue=media-sync --stop-when-empty --sleep=2 --tries=5 --timeout=3600 --memory=256 >> %s 2>&1 &',
+            escapeshellarg($artisan),
+            escapeshellarg($conn),
+            escapeshellarg($log)
+        );
+        @pclose(@popen($cmd, 'r'));
+    }
+
+    protected function collectRichMediaDescriptors($settings, ?string $bucket): array
+    {
+        $items = [];
+        $seen = [];
+        $push = function (string $cat, string $entityType, ?int $entityId, string $title, ?string $url, int $priority) use (&$items, &$seen, $bucket) {
+            $url = trim((string) $url);
+            if ($url === '' || isset($seen[$url])) return;
+            $rel = $this->extractRelativePath($url, $bucket);
+            if (!$rel) return;
+            $seen[$url] = true;
+            $items[] = [
+                'category' => $cat,
+                'entity_type' => $entityType,
+                'entity_id' => $entityId,
+                'title' => $title,
+                'url' => $url,
+                'rel' => $rel,
+                'priority' => $priority,
+            ];
+        };
+
+        if (Schema::hasTable('slider')) {
+            foreach (DB::table('slider')->get() as $sl) {
+                $push('artwork', 'slider', (int) $sl->id, ($sl->slider_title ?: 'Slider #' . $sl->id), $sl->slider_image ?? null, 15);
+                $push('artwork', 'slider', (int) $sl->id, ($sl->slider_title ?: 'Slider #' . $sl->id) . ' (Mobile)', $sl->slider_image_mobile ?? null, 15);
+            }
+        }
+        if (Schema::hasTable('language')) {
+            foreach (DB::table('language')->get() as $lang) {
+                $push('artwork', 'language', (int) $lang->id, $lang->language_name ?: 'Language #' . $lang->id, $lang->language_image ?? null, 18);
+            }
+        }
+        if (Schema::hasTable('movie_videos')) {
+            foreach (DB::table('movie_videos')->get() as $m) {
+                $t = $m->video_title ?: ('Movie #' . $m->id);
+                foreach (['video_image', 'video_image_thumb'] as $f) $push('movies', 'movie', (int) $m->id, "$t (Poster)", $m->$f ?? null, 20);
+                foreach (['video_url', 'video_url_1080', 'video_url_720', 'video_url_480', 'trailer_url', 'download_url', 'subtitle_url1', 'subtitle_url2', 'subtitle_url3'] as $f) {
+                    $push('movies', 'movie', (int) $m->id, $t, $m->$f ?? null, 30);
+                }
+            }
+        }
+        if (Schema::hasTable('series')) {
+            foreach (DB::table('series')->get() as $s) {
+                $push('series', 'series', (int) $s->id, ($s->series_name ?: 'Series #' . $s->id) . ' (Poster)', $s->series_poster ?? null, 20);
+            }
+        }
+        if (Schema::hasTable('season')) {
+            foreach (DB::table('season')->get() as $se) {
+                $t = $se->season_name ?: ('Season #' . $se->id);
+                $push('series', 'season', (int) $se->id, "$t (Poster)", $se->season_poster ?? null, 20);
+                $push('series', 'season', (int) $se->id, "$t (Trailer)", $se->trailer_url ?? null, 35);
+            }
+        }
+        if (Schema::hasTable('episodes')) {
+            foreach (DB::table('episodes')->get() as $ep) {
+                $t = $ep->video_title ?: ('Episode #' . $ep->id);
+                $push('series', 'episode', (int) $ep->id, "$t (Poster)", $ep->video_image ?? null, 22);
+                foreach (['video_url', 'video_url_1080', 'video_url_720', 'video_url_480', 'download_url', 'subtitle_url1', 'subtitle_url2', 'subtitle_url3'] as $f) {
+                    $push('series', 'episode', (int) $ep->id, $t, $ep->$f ?? null, 32);
+                }
+            }
+        }
+        if (Schema::hasTable('creator_contents')) {
+            foreach (DB::table('creator_contents')->get() as $c) {
+                $t = $c->title ?: ('Masala #' . $c->id);
+                foreach (['thumbnail', 'thumbnail_url', 'poster_url'] as $f) $push('masala', 'masala', (int) $c->id, "$t (Thumb)", $c->$f ?? null, 22);
+                foreach (['video_url', 'trailer_url'] as $f) $push('masala', 'masala', (int) $c->id, $t, $c->$f ?? null, 28);
+            }
+        }
+        if (Schema::hasTable('actor_director')) {
+            foreach (DB::table('actor_director')->get() as $a) {
+                $push('actors', 'actor', (int) $a->id, $a->ad_name ?: ('Cast #' . $a->id), $a->ad_image ?? null, 90);
+            }
+        }
+
+        usort($items, fn ($a, $b) => $a['priority'] <=> $b['priority']);
+        return $items;
     }
 
     protected function isVideoOrPlaylistUrl(string $url): bool
