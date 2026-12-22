@@ -818,7 +818,36 @@ class SyncFromCloudCommand extends Command
         return array_values(array_unique(array_filter($urls)));
     }
 
-    protected function extractRelativePath(string $url, ?string $bucket): ?string
+    public function resolveSettingsAndUrlsSync(array $urls, int $concurrency = 6): array
+    {
+        $this->visitedDownloads = [];
+        $this->stats = ['downloaded' => 0, 'cached' => 0, 'missing' => 0, 'failed' => 0, 'bytes' => 0];
+
+        $settings = Schema::hasTable('settings') ? DB::table('settings')->first() : null;
+        if ($settings && ($settings->storage_disk ?? '') === 's3' && !empty($settings->aws_access_key_id)) {
+            config([
+                'filesystems.disks.s3.key' => $settings->aws_access_key_id,
+                'filesystems.disks.s3.secret' => $settings->aws_secret_access_key,
+                'filesystems.disks.s3.region' => $settings->aws_default_region,
+                'filesystems.disks.s3.bucket' => $settings->aws_bucket,
+                'filesystems.disks.s3.endpoint' => $settings->aws_endpoint,
+                'filesystems.disks.s3.use_path_style_endpoint' => (bool) $settings->aws_use_path_style_endpoint,
+            ]);
+        }
+
+        $queue = array_values(array_unique(array_filter(array_map('strval', $urls))));
+        if (!empty($queue)) {
+            $this->syncQueueInParallel($queue, $settings, max(1, min(12, $concurrency)), microtime(true));
+        }
+
+        if (function_exists('clear_api_cache')) {
+            clear_api_cache();
+        }
+
+        return $this->stats;
+    }
+
+    public function extractRelativePath(string $url, ?string $bucket): ?string
     {
         if (str_starts_with($url, 'http://') || str_starts_with($url, 'https://')) {
             $parsed = parse_url($url);
