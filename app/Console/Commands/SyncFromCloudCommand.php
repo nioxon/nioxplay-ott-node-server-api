@@ -309,7 +309,7 @@ class SyncFromCloudCommand extends Command
         }
 
         if (!empty($pendingHttp)) {
-            $completed = $this->runCurlMultiDownloads($pendingHttp, $settings, $concurrency, function ($item, $ok, $notFound, $bytes) use (&$processed, $total, &$hlsPlaylists, $startedAt) {
+            $completed = $this->runCurlMultiDownloads($pendingHttp, $settings, $concurrency, function ($item, $ok, $notFound, $bytes) use (&$processed, $total, &$hlsPlaylists, $startedAt, $settings) {
                 $processed++;
                 if ($ok) {
                     $this->stats['downloaded']++;
