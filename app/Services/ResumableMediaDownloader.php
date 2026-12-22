@@ -168,9 +168,7 @@ class ResumableMediaDownloader
             ]);
         }
 
-        $this->rewriteCatalogReferencesToLocal($task->source_url, $rel);
-
-        // If HLS playlist, download child playlists and segments with resumable parallel batching
+        // If HLS playlist, download child playlists and segments with resumable parallel batching FIRST
         if (str_ends_with(strtolower($rel), '.m3u8')) {
             $hlsResult = $this->syncHlsSegments($task->source_url, $rel, $settings, $task);
             if (!$hlsResult['ok']) {
@@ -182,6 +180,8 @@ class ResumableMediaDownloader
                 return false;
             }
         }
+
+        $this->rewriteCatalogReferencesToLocal($task->source_url, $rel);
 
         $finalSize = file_exists($targetPath) ? (int) filesize($targetPath) : $task->bytes_downloaded;
         $task->update([
@@ -486,10 +486,72 @@ class ResumableMediaDownloader
         return ['ok' => false, 'bytes' => 0, 'error' => 'S3 copy empty'];
     }
 
+    public function isHlsPlaylistFullyCached(string $playlistRel, ?string $bucket = null): bool
+    {
+        $publicDisk = Storage::disk('public');
+        $playlistRel = ltrim($playlistRel, '/');
+        if (!$publicDisk->exists($playlistRel) || $publicDisk->size($playlistRel) <= 0) {
+            return false;
+        }
+
+        $playlists = [$playlistRel];
+        $visited = [];
+        $hasMediaSegments = false;
+
+        while (!empty($playlists)) {
+            $curRel = array_shift($playlists);
+            if (isset($visited[$curRel])) continue;
+            $visited[$curRel] = true;
+
+            if (!$publicDisk->exists($curRel) || $publicDisk->size($curRel) <= 0) {
+                return false;
+            }
+
+            $content = $publicDisk->get($curRel);
+            if (empty($content)) return false;
+
+            $dir = trim(dirname($curRel), './');
+            $prefix = $dir !== '' ? ($dir . '/') : '';
+
+            foreach (preg_split('/\r\n|\r|\n/', $content) as $line) {
+                $trimmed = trim($line);
+                if ($trimmed === '') continue;
+                if (str_starts_with($trimmed, '#')) {
+                    if (preg_match('/URI="([^"]+)"/', $trimmed, $m)) {
+                        $childRef = $m[1];
+                    } else {
+                        continue;
+                    }
+                } else {
+                    $childRef = $trimmed;
+                }
+
+                if (str_starts_with($childRef, 'http://') || str_starts_with($childRef, 'https://') || str_starts_with($childRef, '/')) {
+                    $childRel = $this->extractRelativePath($childRef, $bucket);
+                } else {
+                    $childRel = ltrim($prefix . ltrim($childRef, '/'), '/');
+                }
+                if (!$childRel) continue;
+
+                if (str_ends_with(strtolower($childRel), '.m3u8')) {
+                    $playlists[] = $childRel;
+                } else {
+                    $hasMediaSegments = true;
+                    if (!$publicDisk->exists($childRel) || $publicDisk->size($childRel) <= 0) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        return $hasMediaSegments || count($visited) > 0;
+    }
+
     protected function syncHlsSegments(string $playlistUrl, string $playlistRel, $settings, MediaSyncTask $task): array
     {
         $publicDisk = Storage::disk('public');
         $bucket = $settings->aws_bucket ?? env('AWS_BUCKET', 'niox-main-bucket');
+        $cdnBase = $this->resolveCdnBase($settings);
 
         $playlists = [['url' => $playlistUrl, 'rel' => $playlistRel]];
         $visited = [];
@@ -504,9 +566,10 @@ class ResumableMediaDownloader
             if (empty($content)) continue;
 
             $cleanUrl = strtok($cur['url'], '?') ?: $cur['url'];
+            $curDir = trim(dirname($cur['rel']), './');
             $baseUrlDir = str_starts_with($cleanUrl, 'http')
                 ? (rtrim(dirname($cleanUrl), '/') . '/')
-                : (rtrim((string) config('services.cloud_sync.server_url'), '/') . '/storage/' . trim(dirname($cur['rel']), './') . '/');
+                : ($cdnBase . '/' . ($curDir !== '' ? ($curDir . '/') : ''));
 
             foreach (preg_split('/\r\n|\r|\n/', $content) as $line) {
                 $trimmed = trim($line);
@@ -520,13 +583,25 @@ class ResumableMediaDownloader
                 } else {
                     $childRef = $trimmed;
                 }
-                $childUrl = str_starts_with($childRef, 'http') ? $childRef : ($baseUrlDir . ltrim($childRef, '/'));
-                $childRel = $this->extractRelativePath($childUrl, $bucket);
-                if (!$childRel) continue;
+
+                if (str_starts_with($childRef, 'http://') || str_starts_with($childRef, 'https://')) {
+                    $childUrl = $childRef;
+                    $childRel = $this->extractRelativePath($childUrl, $bucket);
+                } elseif (str_starts_with($childRef, '/')) {
+                    $childRel = $this->extractRelativePath($childRef, $bucket);
+                    $childUrl = $childRel ? ($cdnBase . '/' . $childRel) : '';
+                } else {
+                    $childRel = ltrim(($curDir !== '' ? ($curDir . '/') : '') . ltrim($childRef, '/'), '/');
+                    $childUrl = $baseUrlDir . ltrim($childRef, '/');
+                }
+                if (!$childRel || !$childUrl) continue;
 
                 if (str_ends_with(strtolower($childRel), '.m3u8')) {
                     if (!($publicDisk->exists($childRel) && $publicDisk->size($childRel) > 0)) {
-                        $this->downloadWithFallbacks($childUrl, $childRel, $publicDisk->path($childRel), $settings);
+                        $subRes = $this->downloadWithFallbacks($childUrl, $childRel, $publicDisk->path($childRel), $settings);
+                        if (!$subRes['ok']) {
+                            return ['ok' => false, 'error' => "Child playlist failed ({$childRel}): " . ($subRes['error'] ?? '')];
+                        }
                     }
                     $playlists[] = ['url' => $childUrl, 'rel' => $childRel];
                 } else {

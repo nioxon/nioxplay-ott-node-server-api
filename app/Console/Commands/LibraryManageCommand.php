@@ -56,6 +56,7 @@ class LibraryManageCommand extends Command
         $statusFilter = strtolower((string) $this->option('status'));
 
         $syncCmd = new SyncFromCloudCommand();
+        $downloader = app(\App\Services\ResumableMediaDownloader::class);
         $settings = Schema::hasTable('settings') ? DB::table('settings')->first() : null;
         $bucket = $settings->aws_bucket ?? env('AWS_BUCKET', 'niox-main-bucket');
         $publicDisk = Storage::disk('public');
@@ -69,18 +70,19 @@ class LibraryManageCommand extends Command
             'ads'    => ['total' => 0, 'downloaded' => 0, 'missing' => 0, 'bytes' => 0],
         ];
 
-        $inspectPublicMedia = function (?string $primaryUrl, ?string $thumbUrl) use ($syncCmd, $bucket, $publicDisk): array {
+        $inspectPublicMedia = function (?string $primaryUrl, ?string $thumbUrl) use ($syncCmd, $downloader, $bucket, $publicDisk): array {
             $rel = $primaryUrl ? $syncCmd->extractRelativePath($primaryUrl, $bucket) : null;
             $thumbRel = $thumbUrl ? $syncCmd->extractRelativePath($thumbUrl, $bucket) : null;
             $downloaded = false;
             $bytes = 0;
 
             if ($rel && $publicDisk->exists($rel) && $publicDisk->size($rel) > 0) {
-                $downloaded = true;
                 $fullPath = $publicDisk->path($rel);
                 if (str_ends_with(strtolower($rel), '.m3u8')) {
+                    $downloaded = $downloader->isHlsPlaylistFullyCached($rel, $bucket);
                     $bytes = $this->hlsDirectorySizeBytes(dirname($fullPath), $fullPath);
                 } else {
+                    $downloaded = true;
                     $bytes = (int) filesize($fullPath);
                 }
             }

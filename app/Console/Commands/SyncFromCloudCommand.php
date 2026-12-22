@@ -279,6 +279,7 @@ class SyncFromCloudCommand extends Command
         $queued = 0;
         $cached = 0;
         $alreadyActive = 0;
+        $downloader = app(\App\Services\ResumableMediaDownloader::class);
 
         foreach ($descriptors as $desc) {
             $isVid = $this->isVideoOrPlaylistUrl($desc['url']);
@@ -288,7 +289,13 @@ class SyncFromCloudCommand extends Command
             $rel = $desc['rel'];
             if (!$rel) continue;
 
+            $isCached = false;
             if ($desc['entity_type'] !== 'ad' && $publicDisk->exists($rel) && $publicDisk->size($rel) > 0) {
+                $isCached = str_ends_with(strtolower($rel), '.m3u8')
+                    ? $downloader->isHlsPlaylistFullyCached($rel, $bucket)
+                    : true;
+            }
+            if ($isCached) {
                 $cached++;
                 $this->rewriteCatalogReferencesToLocal($desc['url'], $rel);
                 continue;
