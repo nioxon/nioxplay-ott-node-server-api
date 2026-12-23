@@ -93,6 +93,7 @@ class ResumableMediaDownloader
     {
         $cdnBase = $this->resolveCdnBase($settings);
         $serverUrl = rtrim((string) config('services.cloud_sync.server_url'), '/');
+        $masterApiUrl = rtrim((string) config('nioxads.api_url'), '/');
         $candidates = [];
 
         if (str_starts_with($url, 'http://') || str_starts_with($url, 'https://')) {
@@ -104,6 +105,10 @@ class ResumableMediaDownloader
                 $candidates[] = $serverUrl . '/' . $relativePath;
                 $candidates[] = $serverUrl . '/storage/' . $relativePath;
             }
+            if ($masterApiUrl !== '' && !str_contains($masterApiUrl, '.test')) {
+                $candidates[] = $masterApiUrl . '/' . $relativePath;
+                $candidates[] = $masterApiUrl . '/storage/' . $relativePath;
+            }
         } else {
             if ($cdnBase !== '') {
                 $candidates[] = $cdnBase . '/' . $relativePath;
@@ -111,6 +116,10 @@ class ResumableMediaDownloader
             if ($serverUrl !== '') {
                 $candidates[] = $serverUrl . '/' . $relativePath;
                 $candidates[] = $serverUrl . '/storage/' . $relativePath;
+            }
+            if ($masterApiUrl !== '' && !str_contains($masterApiUrl, '.test')) {
+                $candidates[] = $masterApiUrl . '/' . $relativePath;
+                $candidates[] = $masterApiUrl . '/storage/' . $relativePath;
             }
         }
 

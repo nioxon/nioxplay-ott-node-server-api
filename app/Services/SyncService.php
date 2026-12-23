@@ -11,17 +11,32 @@ class SyncService
     protected $apiUrl;
     protected $deviceId;
     protected $apiToken;
+    public ?string $lastError = null;
+    public array $summary = [];
 
     public function __construct()
     {
-        $this->apiUrl = config('nioxads.api_url'); // set in config
+        $configuredUrl = (string) config('nioxads.api_url');
+        $this->apiUrl = ($configuredUrl !== '' && !str_contains($configuredUrl, '.test'))
+            ? rtrim($configuredUrl, '/')
+            : 'https://master-api.nioxon.cloud';
         $this->deviceId = config('nioxads.device_id');
         $this->apiToken = config('nioxads.api_token');
     }
 
     public function sync()
     {
+        $this->lastError = null;
+        $this->summary = [];
+
+        if (empty($this->deviceId) || empty($this->apiToken)) {
+            $this->lastError = 'Device not linked yet (NIOXADS_DEVICE_ID / NIOXADS_API_TOKEN missing). Run: sudo nioxon link-bus <ACTIVATION_CODE>';
+            \Log::warning('[SyncService] ' . $this->lastError);
+            return false;
+        }
+
         if (!app(NetworkService::class)->isOnline()) {
+            $this->lastError = 'Server detected as OFFLINE — skipping Ads sync.';
             \Log::warning('[SyncService] Device is detected as OFFLINE. Skipping sync.');
             return false; // 🚫 no internet → skip
         }
@@ -131,9 +146,11 @@ class SyncService
                 ]);
 
             if ($response->status() === 404) {
+                $this->lastError = "Device '{$this->deviceId}' not found on Master Server ({$this->apiUrl}) — re-run: sudo nioxon link-bus <CODE>";
                 \Log::warning('[SyncService] Pull skipped. Device not found on Master Server.', ['device_id' => $this->deviceId]);
                 return false;
             } elseif (!$response->successful()) {
+                $this->lastError = "Master Server HTTP {$response->status()}: " . mb_substr($response->body(), 0, 200);
                 \Log::error('[SyncService] Master Server API Failed', ['status' => $response->status(), 'response' => $response->body()]);
                 return false;
             }
@@ -285,12 +302,24 @@ class SyncService
             // 🔥 Trigger media download
             $activeIds = collect($creatives)->pluck('id')->toArray();
 
-            app(MediaDownloadService::class)->syncMedia($activeIds);
+            /** @var MediaDownloadService $dlSvc */
+            $dlSvc = app(MediaDownloadService::class);
+            $dlSvc->syncMedia($activeIds);
 
-            \Log::info('[SyncService] Sync completed successfully. Download queued for ' . count($activeIds) . ' creatives.');
+            $this->summary = [
+                'campaigns' => count($campaigns),
+                'creatives' => count($activeIds),
+                'downloaded' => $dlSvc->stats['downloaded'] ?? 0,
+                'cached' => $dlSvc->stats['cached'] ?? 0,
+                'failed' => $dlSvc->stats['failed'] ?? 0,
+                'download_error' => $dlSvc->lastError,
+            ];
+
+            \Log::info('[SyncService] Sync completed.', $this->summary);
             return true;
 
         } catch (\Exception $e) {
+            $this->lastError = $e->getMessage();
             \Log::error('[SyncService] Exception occurred: ' . $e->getMessage() . ' at line ' . $e->getLine());
             return false;
         }

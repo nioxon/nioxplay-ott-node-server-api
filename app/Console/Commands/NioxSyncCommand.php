@@ -32,21 +32,37 @@ class NioxSyncCommand extends Command
 
         $this->warn('Checking server connection and keys...');
         $apiUrl = config('nioxads.api_url');
+        if (empty($apiUrl) || str_contains((string) $apiUrl, '.test')) {
+            $apiUrl = 'https://master-api.nioxon.cloud';
+        }
         $deviceId = config('nioxads.device_id');
-        
-        $this->line("Cloud API URL:  " . ($apiUrl ?: 'Not Set (Fallback to test mode)'));
-        $this->line("Local Device ID: " . ($deviceId ?: 'Not Set'));
+
+        $this->line("Cloud API URL:  " . $apiUrl);
+        $this->line("Local Device ID: " . ($deviceId ?: 'Not Set (run: sudo nioxon link-bus <KEY>)'));
 
         $this->warn('Executing synchronization handler...');
         $result = $syncService->sync();
 
         if ($result) {
+            $s = $syncService->summary;
+            $this->info(sprintf(
+                'Sync Summary: Campaigns=%d | Creatives=%d | Downloaded=%d | Cached=%d | Failed=%d',
+                $s['campaigns'] ?? 0,
+                $s['creatives'] ?? 0,
+                $s['downloaded'] ?? 0,
+                $s['cached'] ?? 0,
+                $s['failed'] ?? 0
+            ));
+            if (!empty($s['download_error'])) {
+                $this->warn('Creative warning: ' . $s['download_error']);
+            }
             $this->info('Synchronization completed successfully!');
-        } else {
-            $this->error('Synchronization skipped or failed. Check storage/logs/laravel.log for details.');
+            $this->info('====================================================');
+            return Command::SUCCESS;
         }
 
+        $this->error('Synchronization failed: ' . ($syncService->lastError ?: 'Check storage/logs/laravel.log for details.'));
         $this->info('====================================================');
-        return Command::SUCCESS;
+        return Command::FAILURE;
     }
 }

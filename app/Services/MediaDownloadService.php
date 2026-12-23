@@ -1,16 +1,22 @@
 <?php
 namespace App\Services;
 
-use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use App\Models\Creative;
 
 
 class MediaDownloadService
 {
+    public ?string $lastError = null;
+    public array $stats = ['downloaded' => 0, 'cached' => 0, 'failed' => 0];
+
     // 🔥 MAIN ENTRY
     public function syncMedia(array $activeCreativeIds)
     {
+        $this->stats = ['downloaded' => 0, 'cached' => 0, 'failed' => 0];
+        $this->lastError = null;
         $this->downloadPending();
         $this->cleanupUnused($activeCreativeIds);
     }
@@ -30,45 +36,60 @@ class MediaDownloadService
     public function download(Creative $creative)
     {
         if (!app(NetworkService::class)->isOnline()) {
+            $this->lastError = 'Server detected as offline';
             return false; // 🚫 no internet → skip
         }
         try {
-
-            // ✅ Skip if already downloaded & not updated
-            if (
-                $creative->is_downloaded &&
-                $creative->downloaded_at &&
-                $creative->updated_at <= $creative->downloaded_at
-            ) {
-                \Log::info("[MediaDownloadService] Creative ID: {$creative->id} already up-to-date.");
-                return true;
-            }
-
-            \Log::info("[MediaDownloadService] Starting download for Creative ID: {$creative->id} from {$creative->file_url}");
-
-            $cleanUrl = strtok($creative->file_url, '?');
+            $localDisk = Storage::disk('local');
+            $cleanUrl = strtok((string) $creative->file_url, '?') ?: '';
             $extension = pathinfo($cleanUrl, PATHINFO_EXTENSION);
             $filename = 'ad_' . $creative->id . ($extension ? '.' . $extension : '.mp4');
             $path = 'ads/' . $filename;
 
-            $disk = Storage::disk('local');
-            $fullDir = $disk->path('ads');
-            if (!file_exists($fullDir)) {
-                @mkdir($fullDir, 0755, true);
+            // Verify actual disk file existence (do not trust stale DB flags alone)
+            $diskHasFile = $creative->local_path
+                && $localDisk->exists($creative->local_path)
+                && $localDisk->size($creative->local_path) > 0;
+
+            if (
+                $diskHasFile &&
+                $creative->is_downloaded &&
+                $creative->downloaded_at &&
+                $creative->updated_at <= $creative->downloaded_at
+            ) {
+                $this->stats['cached']++;
+                \Log::info("[MediaDownloadService] Creative ID: {$creative->id} already up-to-date.");
+                return true;
             }
-            $targetPath = $disk->path($path);
 
-            // Stream directly to local file using Guzzle sink to prevent PHP memory exhaustion
-            $response = Http::withoutVerifying()
-                ->timeout(300)
-                ->withOptions(['sink' => $targetPath])
-                ->get($creative->file_url);
+            if (empty($creative->file_url)) {
+                $this->stats['failed']++;
+                $this->lastError = "Creative #{$creative->id} has empty file_url";
+                return false;
+            }
 
-            if (!$response->successful() || !file_exists($targetPath) || filesize($targetPath) === 0) {
-                if (file_exists($targetPath)) {
-                    @unlink($targetPath);
-                }
-                \Log::error("[MediaDownloadService] Download failed for Creative ID: {$creative->id}. HTTP Status: " . $response->status());
+            \Log::info("[MediaDownloadService] Starting resumable download for Creative ID: {$creative->id} from {$creative->file_url}");
+
+            $fullDir = $localDisk->path('ads');
+            if (!file_exists($fullDir)) {
+                @mkdir($fullDir, 0775, true);
+            }
+            $targetPath = $localDisk->path($path);
+
+            /** @var ResumableMediaDownloader $downloader */
+            $downloader = app(ResumableMediaDownloader::class);
+            $settings = Schema::hasTable('settings') ? DB::table('settings')->first() : null;
+            $downloader->configureS3FromSettings($settings);
+            $bucket = $settings->aws_bucket ?? env('AWS_BUCKET', 'niox-main-bucket');
+
+            $rawUrl = trim((string) $creative->file_url);
+            $rel = $downloader->extractRelativePath($rawUrl, $bucket) ?: ltrim($rawUrl, '/');
+            $res = $downloader->downloadWithFallbacks($rawUrl, $rel, $targetPath, $settings);
+
+            if (!$res['ok']) {
+                $this->stats['failed']++;
+                $this->lastError = "Creative #{$creative->id}: " . ($res['error'] ?? 'Download failed');
+                \Log::error("[MediaDownloadService] Download failed for Creative ID: {$creative->id} — {$this->lastError}");
                 return false;
             }
 
@@ -84,10 +105,13 @@ class MediaDownloadService
                 'downloaded_at' => now()
             ]);
 
+            $this->stats['downloaded']++;
             \Log::info("[MediaDownloadService] Successfully downloaded and saved Creative ID: {$creative->id} to {$path} (" . round(filesize($targetPath) / 1024 / 1024, 2) . " MB)");
             return true;
 
         } catch (\Exception $e) {
+            $this->stats['failed']++;
+            $this->lastError = $e->getMessage();
             \Log::error("[MediaDownloadService] Exception while downloading Creative ID: {$creative->id} - " . $e->getMessage());
             return false;
         }
