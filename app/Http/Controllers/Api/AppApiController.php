@@ -187,15 +187,18 @@ class AppApiController extends Controller
             return Response::json(array('Niox_Play_App' => $response, 'status_code' => 200));
         }
 
-        $user = User::where('phone', $phone)->first(); 
-        
+        $cleanPhone = substr(preg_replace('/[^0-9]/', '', $phone), -10);
+        $user = User::whereIn('phone', [$phone, $cleanPhone, '91' . $cleanPhone, '+91' . $cleanPhone])->first();
+        $isNewUser = false;
+
         // Auto-register user if they don't exist
         if (!$user) {
+            $isNewUser = true;
             $user = new User;
             $user->usertype = 'User';
-            $user->name = $name ?: 'User_' . substr($phone, -4); 
-            $user->phone = $phone;
-            $user->email = $email ?: preg_replace('/[^0-9]/', '', $phone) . '@placeholder.com';         
+            $user->name = $name ?: 'User_' . substr($cleanPhone, -4); 
+            $user->phone = $cleanPhone ?: $phone;
+            $user->email = $email ?: ($cleanPhone ?: preg_replace('/[^0-9]/', '', $phone)) . '@placeholder.com';         
             $user->password = bcrypt(Str::random(12)); 
             $user->status = 1;
            
@@ -250,6 +253,7 @@ class AppApiController extends Controller
             'email' => $user->email,
             'phone' => $user->phone,
             'user_image' => $user_image,
+            'is_new_user' => $isNewUser,
             'msg' => 'Login successfully...',
             'success' => '1'
         );
