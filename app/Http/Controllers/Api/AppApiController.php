@@ -3052,7 +3052,8 @@ class AppApiController extends Controller
             foreach ($eligible as $match) {
                 $camp = $match['campaign'];
                 $creat = $match['creative'];
-                $fileUrl = $mediaService->getPlayableUrl($creat) ?: (function_exists('cdn_media_url') ? cdn_media_url($creat->file_url) : $creat->file_url);
+                $rawFileUrl = $mediaService->getPlayableUrl($creat) ?: $creat->file_url;
+                $fileUrl = niox_media_url($rawFileUrl) ?: (function_exists('cdn_media_url') ? cdn_media_url($creat->file_url) : $creat->file_url);
                 $items[] = [
                     'id' => (string)$creat->id,
                     'campaign_id' => (string)$camp->id,
@@ -3092,7 +3093,8 @@ class AppApiController extends Controller
         for ($i = 0; $i < count($selectedMatches); $i++) {
             $c = $selectedMatches[$i]['campaign'];
             $cr = $selectedMatches[$i]['creative'];
-            $fileUrl = $mediaService->getPlayableUrl($cr) ?: (function_exists('cdn_media_url') ? cdn_media_url($cr->file_url) : $cr->file_url);
+            $rawFileUrl = $mediaService->getPlayableUrl($cr) ?: $cr->file_url;
+            $fileUrl = niox_media_url($rawFileUrl) ?: (function_exists('cdn_media_url') ? cdn_media_url($cr->file_url) : $cr->file_url);
             $clickUrl = $c->click_url ?: ($cr->click_url ?: '');
 
             $podAds[] = [

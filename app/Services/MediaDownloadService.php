@@ -154,14 +154,25 @@ class MediaDownloadService
     // ==============================
     public function getPlayableUrl(Creative $creative)
     {
+        $ext = pathinfo((string) ($creative->local_path ?: strtok((string) $creative->file_url, '?') ?: 'ad.mp4'), PATHINFO_EXTENSION) ?: 'mp4';
+        $filename = $creative->local_path ? basename($creative->local_path) : ('ad_' . $creative->id . '.' . $ext);
+
+        // 1. Prefer direct Nginx static /hls/ads/ (supports HTTP byte-ranges + zero-PHP sendfile)
+        if ($filename && is_file('/opt/nioxon/media/hls/ads/' . $filename) && filesize('/opt/nioxon/media/hls/ads/' . $filename) > 0) {
+            return url('/hls/ads/' . $filename);
+        }
+
+        // 2. Fallback to Laravel Storage::disk('local') or /opt/nioxon/media/ served via /api/v1/device/play-ad/{id}
         if (
-            $creative->is_downloaded &&
-            $creative->local_path &&
-            Storage::disk('local')->exists($creative->local_path)
+            ($creative->local_path && Storage::disk('local')->exists($creative->local_path)) ||
+            ($creative->local_path && is_file('/opt/nioxon/media/' . ltrim($creative->local_path, '/')))
         ) {
             return url("/api/v1/device/play-ad/{$creative->id}");
         }
 
-        return $creative->file_url;
+        // 3. Last resort: normalize raw file URL (resolves any local storage relative path or CDN URL)
+        return function_exists('niox_media_url')
+            ? niox_media_url($creative->file_url)
+            : $creative->file_url;
     }
 }
