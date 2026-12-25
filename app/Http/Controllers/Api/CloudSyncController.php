@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 
 class CloudSyncController extends Controller
 {
@@ -36,19 +37,30 @@ class CloudSyncController extends Controller
         }
 
         try {
-            // Retrieve all content catalog tables
-            $data = [
-                'settings'        => DB::table('settings')->get(),
-                'language'        => DB::table('language')->get(),
-                'genres'          => DB::table('genres')->get(),
-                'actor_director'  => DB::table('actor_director')->get(),
-                'series'          => DB::table('series')->get(),
-                'season'          => DB::table('season')->get(),
-                'episodes'        => DB::table('episodes')->get(),
-                'movie_videos'    => DB::table('movie_videos')->get(),
-                'slider'          => DB::table('slider')->get(),
-                'home_sections'   => DB::table('home_sections')->get(),
+            // Retrieve all content catalog & ad campaign tables
+            $tables = [
+                'settings',
+                'language',
+                'genres',
+                'actor_director',
+                'series',
+                'season',
+                'episodes',
+                'movie_videos',
+                'slider',
+                'home_sections',
+                'creator_contents',
+                'campaigns',
+                'creatives',
+                'ad_settings',
             ];
+
+            $data = [];
+            foreach ($tables as $tbl) {
+                if (Schema::hasTable($tbl)) {
+                    $data[$tbl] = DB::table($tbl)->get();
+                }
+            }
 
             return response()->json([
                 'status' => true,

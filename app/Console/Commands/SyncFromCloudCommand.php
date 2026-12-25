@@ -290,14 +290,28 @@ class SyncFromCloudCommand extends Command
             if (!$rel) continue;
 
             $isCached = false;
-            if ($desc['entity_type'] !== 'ad' && $publicDisk->exists($rel) && $publicDisk->size($rel) > 0) {
+            if ($desc['entity_type'] === 'ad') {
+                $localDisk = Storage::disk('local');
+                $cleanAdUrl = strtok((string) $desc['url'], '?') ?: '';
+                $ext = pathinfo($cleanAdUrl, PATHINFO_EXTENSION);
+                $adRel = 'ads/ad_' . $desc['entity_id'] . ($ext ? '.' . $ext : '.mp4');
+                $isCached = $localDisk->exists($adRel) && $localDisk->size($adRel) > 0;
+            } elseif ($publicDisk->exists($rel) && $publicDisk->size($rel) > 0) {
                 $isCached = str_ends_with(strtolower($rel), '.m3u8')
                     ? $downloader->isHlsPlaylistFullyCached($rel, $bucket)
                     : true;
             }
             if ($isCached) {
                 $cached++;
-                $this->rewriteCatalogReferencesToLocal($desc['url'], $rel);
+                if ($desc['entity_type'] === 'ad' && !empty($desc['entity_id'])) {
+                    DB::table('creatives')->where('id', (int) $desc['entity_id'])->update([
+                        'local_path' => $rel,
+                        'is_downloaded' => 1,
+                        'downloaded_at' => now(),
+                    ]);
+                } else {
+                    $this->rewriteCatalogReferencesToLocal($desc['url'], $rel);
+                }
                 continue;
             }
 
@@ -441,6 +455,31 @@ class SyncFromCloudCommand extends Command
                 $t = $c->title ?: ('Masala #' . $c->id);
                 foreach (['thumbnail', 'thumbnail_url', 'poster_url'] as $f) $push('masala', 'masala', (int) $c->id, "$t (Thumb)", $c->$f ?? null, 22);
                 foreach (['video_url', 'trailer_url'] as $f) $push('masala', 'masala', (int) $c->id, $t, $c->$f ?? null, 28);
+            }
+        }
+        if (Schema::hasTable('creatives')) {
+            $campNames = Schema::hasTable('campaigns')
+                ? DB::table('campaigns')->pluck('name', 'id')
+                : collect();
+            foreach (DB::table('creatives')->get() as $cr) {
+                $url = trim((string) ($cr->file_url ?? ''));
+                if ($url === '' || isset($seen[$url]) || str_contains($url, 'example.com') || str_contains($url, 'e2e-ad.mp4')) {
+                    continue;
+                }
+                $cleanAdUrl = strtok($url, '?') ?: '';
+                $ext = pathinfo($cleanAdUrl, PATHINFO_EXTENSION);
+                $rel = 'ads/ad_' . (int) $cr->id . ($ext ? '.' . $ext : '.mp4');
+                $seen[$url] = true;
+                $campName = $campNames->get($cr->campaign_id) ?: ('Campaign #' . $cr->campaign_id);
+                $items[] = [
+                    'category' => 'ads',
+                    'entity_type' => 'ad',
+                    'entity_id' => (int) $cr->id,
+                    'title' => "{$campName} (Ad #{$cr->id})",
+                    'url' => $url,
+                    'rel' => $rel,
+                    'priority' => 12,
+                ];
             }
         }
         if (Schema::hasTable('actor_director')) {
@@ -999,6 +1038,31 @@ class SyncFromCloudCommand extends Command
         }
 
         // Collect cast/crew avatars last so core movies, posters, sliders, and shows sync first
+        if (Schema::hasTable('creatives')) {
+            $campNames = Schema::hasTable('campaigns')
+                ? DB::table('campaigns')->pluck('name', 'id')
+                : collect();
+            foreach (DB::table('creatives')->get() as $cr) {
+                $url = trim((string) ($cr->file_url ?? ''));
+                if ($url === '' || isset($seen[$url]) || str_contains($url, 'example.com') || str_contains($url, 'e2e-ad.mp4')) {
+                    continue;
+                }
+                $cleanAdUrl = strtok($url, '?') ?: '';
+                $ext = pathinfo($cleanAdUrl, PATHINFO_EXTENSION);
+                $rel = 'ads/ad_' . (int) $cr->id . ($ext ? '.' . $ext : '.mp4');
+                $seen[$url] = true;
+                $campName = $campNames->get($cr->campaign_id) ?: ('Campaign #' . $cr->campaign_id);
+                $items[] = [
+                    'category' => 'ads',
+                    'entity_type' => 'ad',
+                    'entity_id' => (int) $cr->id,
+                    'title' => "{$campName} (Ad #{$cr->id})",
+                    'url' => $url,
+                    'rel' => $rel,
+                    'priority' => 12,
+                ];
+            }
+        }
         if (Schema::hasTable('actor_director')) {
             foreach (DB::table('actor_director')->get() as $actor) {
                 if (!empty($actor->ad_image)) $urls[] = $actor->ad_image;

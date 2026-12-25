@@ -222,6 +222,7 @@ class ResumableMediaDownloader
         $filename = 'ad_' . $creative->id . ($ext ? '.' . $ext : '.mp4');
         $relPath = 'ads/' . $filename;
         $localDisk = Storage::disk('local');
+        @mkdir($localDisk->path('ads'), 0775, true);
         $targetPath = $localDisk->path($relPath);
 
         if ($localDisk->exists($relPath) && $localDisk->size($relPath) > 0 && $creative->is_downloaded) {
@@ -237,17 +238,27 @@ class ResumableMediaDownloader
             return true;
         }
 
-        $res = $this->streamRangeToFile((string) $creative->file_url, $targetPath, $task);
+        $settings = \Illuminate\Support\Facades\Schema::hasTable('settings')
+            ? \Illuminate\Support\Facades\DB::table('settings')->first()
+            : null;
+        $this->configureS3FromSettings($settings);
+        $bucket = $settings->aws_bucket ?? env('AWS_BUCKET', 'niox-main-bucket');
+        $srcUrl = trim((string) $creative->file_url);
+        $s3Rel = $this->extractRelativePath($srcUrl, $bucket) ?: ltrim($srcUrl, '/');
+        $res = $this->downloadWithFallbacks($srcUrl, $s3Rel, $targetPath, $settings, $task);
         if (!$res['ok']) {
             $task->update([
-                'status' => $res['http_code'] === 404 ? 'missing_404' : 'failed',
+                'status' => ($res['http_code'] ?? 0) === 404 ? 'missing_404' : 'failed',
                 'speed_bps' => 0,
                 'last_error' => $res['error'] ?? 'Ad download failed',
             ]);
-            return $res['http_code'] === 404;
+            return ($res['http_code'] ?? 0) === 404;
         }
 
         $busCdnDir = '/opt/nioxon/media/hls/ads';
+        if (is_dir('/opt/nioxon/media/hls') && !is_dir($busCdnDir)) {
+            @mkdir($busCdnDir, 0775, true);
+        }
         if (is_dir($busCdnDir) && is_writable($busCdnDir)) {
             @copy($targetPath, $busCdnDir . '/' . $filename);
         }

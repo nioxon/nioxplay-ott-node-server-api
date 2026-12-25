@@ -29,16 +29,14 @@ class SyncService
         $this->lastError = null;
         $this->summary = [];
 
-        if (empty($this->deviceId) || empty($this->apiToken)) {
-            $this->lastError = 'Device not linked yet (NIOXADS_DEVICE_ID / NIOXADS_API_TOKEN missing). Run: sudo nioxon link-bus <ACTIVATION_CODE>';
-            \Log::warning('[SyncService] ' . $this->lastError);
-            return false;
-        }
-
         if (!app(NetworkService::class)->isOnline()) {
             $this->lastError = 'Server detected as OFFLINE — skipping Ads sync.';
             \Log::warning('[SyncService] Device is detected as OFFLINE. Skipping sync.');
             return false; // 🚫 no internet → skip
+        }
+
+        if (empty($this->deviceId) || empty($this->apiToken)) {
+            return $this->syncFromCloudCatalogFallback();
         }
 
         try {
@@ -201,8 +199,11 @@ class SyncService
                 if (!isset($c['category'])) {
                     $c['category'] = 'Other';
                 }
-                if (!isset($c['status'])) {
+                if (!isset($c['status']) || in_array(strtolower((string) $c['status']), ['active', 'approved'], true)) {
                     $c['status'] = 'active';
+                }
+                if (!isset($c['is_deleted'])) {
+                    $c['is_deleted'] = 0;
                 }
 
                 // 🚀 Remove the nested array so Eloquent doesn't crash trying to save it!
@@ -321,6 +322,92 @@ class SyncService
         } catch (\Exception $e) {
             $this->lastError = $e->getMessage();
             \Log::error('[SyncService] Exception occurred: ' . $e->getMessage() . ' at line ' . $e->getLine());
+            return false;
+        }
+    }
+
+    /**
+     * Fallback ads sync for Unlinked Golden Master servers using Cloud OTT export.
+     */
+    protected function syncFromCloudCatalogFallback(): bool
+    {
+        $cloudUrl = rtrim((string) (config('services.cloud_sync.server_url') ?: env('CLOUD_SERVER_URL', 'https://nioxplay.nioxon.cloud')), '/');
+        $cloudToken = (string) (config('services.cloud_sync.token') ?: env('CLOUD_SYNC_TOKEN', ''));
+        if ($cloudUrl === '' || $cloudToken === '') {
+            $this->lastError = 'Device not linked and CLOUD_SYNC_TOKEN is missing. Link bus or configure cloud sync.';
+            return false;
+        }
+
+        try {
+            $res = Http::withoutVerifying()->timeout(30)->withToken($cloudToken)->get($cloudUrl . '/api/v1/sync/cloud-data');
+            if (!$res->successful() || empty($res->json('status'))) {
+                $this->lastError = 'Cloud ads export returned HTTP ' . $res->status();
+                return false;
+            }
+            $data = $res->json('data') ?? [];
+            $campaigns = $data['campaigns'] ?? [];
+            $creatives = $data['creatives'] ?? [];
+            $adSettings = $data['ad_settings'] ?? [];
+
+            $validCampCols = array_flip(\Illuminate\Support\Facades\Schema::getColumnListing('campaigns'));
+            $validCrCols = array_flip(\Illuminate\Support\Facades\Schema::getColumnListing('creatives'));
+
+            foreach ($campaigns as $c) {
+                $c = (array) $c;
+                if (in_array(strtolower((string) ($c['status'] ?? '')), ['active', 'approved'], true)) {
+                    $c['status'] = 'active';
+                }
+                $c = array_intersect_key($c, $validCampCols);
+                foreach ($c as $k => $v) {
+                    if (is_array($v) || is_object($v)) $c[$k] = json_encode($v);
+                }
+                if (isset($c['id'])) {
+                    Campaign::updateOrCreate(['id' => $c['id']], $c);
+                }
+            }
+
+            $activeIds = [];
+            foreach ($creatives as $cr) {
+                $cr = (array) $cr;
+                unset($cr['local_path'], $cr['is_downloaded'], $cr['downloaded_at']);
+                $cr = array_intersect_key($cr, $validCrCols);
+                foreach ($cr as $k => $v) {
+                    if (is_array($v) || is_object($v)) $cr[$k] = json_encode($v);
+                }
+                if (isset($cr['id'])) {
+                    Creative::updateOrCreate(['id' => $cr['id']], $cr);
+                    $activeIds[] = $cr['id'];
+                }
+            }
+
+            if (\Illuminate\Support\Facades\Schema::hasTable('ad_settings')) {
+                foreach ($adSettings as $row) {
+                    $r = (array) $row;
+                    if (!empty($r['key'])) {
+                        \Illuminate\Support\Facades\DB::table('ad_settings')->updateOrInsert(
+                            ['key' => $r['key']],
+                            ['value' => $r['value'] ?? null, 'updated_at' => now(), 'created_at' => now()]
+                        );
+                    }
+                }
+            }
+
+            /** @var MediaDownloadService $dlSvc */
+            $dlSvc = app(MediaDownloadService::class);
+            $dlSvc->syncMedia($activeIds);
+
+            $this->summary = [
+                'campaigns' => count($campaigns),
+                'creatives' => count($activeIds),
+                'downloaded' => $dlSvc->stats['downloaded'] ?? 0,
+                'cached' => $dlSvc->stats['cached'] ?? 0,
+                'failed' => $dlSvc->stats['failed'] ?? 0,
+                'download_error' => $dlSvc->lastError,
+            ];
+            return true;
+        } catch (\Throwable $e) {
+            $this->lastError = $e->getMessage();
+            \Log::error('[SyncService] Cloud fallback error: ' . $e->getMessage());
             return false;
         }
     }

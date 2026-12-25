@@ -95,6 +95,9 @@ class MediaDownloadService
 
             // Also mirror to /opt/nioxon/media/hls/ads if in-bus local CDN directory exists
             $busCdnDir = '/opt/nioxon/media/hls/ads';
+            if (is_dir('/opt/nioxon/media/hls') && !is_dir($busCdnDir)) {
+                @mkdir($busCdnDir, 0775, true);
+            }
             if (is_dir($busCdnDir) && is_writable($busCdnDir)) {
                 @copy($targetPath, $busCdnDir . '/' . $filename);
             }
