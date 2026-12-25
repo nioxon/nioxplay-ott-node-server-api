@@ -504,3 +504,51 @@ if (!function_exists('getcong')) {
         return null;
     }
 }
+
+if (!function_exists('niox_media_url')) {
+    function niox_media_url(?string $path): string
+    {
+        $raw = trim((string) $path);
+        if ($raw === '') {
+            return '';
+        }
+
+        // Unwrap any accidentally double-prefixed URL like http://192.168.1.2/https://cdn.nioxplay.com/...
+        if (preg_match('#^https?://[^/]+/(https?://.*)$#i', $raw, $m)) {
+            $raw = $m[1];
+        }
+
+        $publicDisk = \Illuminate\Support\Facades\Storage::disk('public');
+
+        if (preg_match('#^https?://#i', $raw)) {
+            $parsed = parse_url($raw);
+            $host = strtolower((string) ($parsed['host'] ?? ''));
+            $urlPath = ltrim((string) ($parsed['path'] ?? ''), '/');
+            $rel = null;
+
+            if (str_contains($host, 'backblazeb2.com')) {
+                $bucket = (string) env('AWS_BUCKET', 'niox-main-bucket');
+                if ($bucket !== '' && str_contains($urlPath, $bucket . '/')) {
+                    $rel = explode($bucket . '/', $urlPath, 2)[1] ?? null;
+                }
+            } elseif (str_starts_with($urlPath, 'storage/')) {
+                $rel = substr($urlPath, strlen('storage/'));
+            } elseif ($host === 'cdn.nioxplay.com' || str_ends_with($host, '.nioxplay.com') || str_ends_with($host, '.nioxon.cloud')) {
+                $rel = $urlPath;
+            }
+
+            if ($rel && $publicDisk->exists($rel)) {
+                return \URL::to('/storage/' . ltrim($rel, '/'));
+            }
+            return $raw;
+        }
+
+        $clean = ltrim($raw, '/');
+        $rel = str_starts_with($clean, 'storage/') ? substr($clean, strlen('storage/')) : $clean;
+        if ($rel !== '' && $publicDisk->exists($rel)) {
+            return \URL::to('/storage/' . ltrim($rel, '/'));
+        }
+
+        return \URL::to('/' . $clean);
+    }
+}

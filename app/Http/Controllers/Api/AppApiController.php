@@ -445,7 +445,7 @@ class AppApiController extends Controller
                 "slider_title"=>stripslashes($slider_data->slider_title),
                 "slider_type"=>$slider_data->slider_type,
                 "slider_post_id"=>$post_id,
-                "slider_image"=>\URL::to('/'.$slider_data->slider_image),
+                "slider_image"=>niox_media_url($slider_data->slider_image),
                 "video_access"=>$video_access,
                 "lang_cat_name"=>$lang_cat_name,
                 "slider_desc"=>$slider_desc,
@@ -488,7 +488,7 @@ class AppApiController extends Controller
                         $watched_info = recently_watched_info($watched_videos->video_type,$watched_videos->video_id);
                         if(!$watched_info) continue;
 
-                        $thumb_image=URL::to('/'.$watched_info->video_image);
+                        $thumb_image=niox_media_url($watched_info->video_image);
 
                         $video_thumb_image=$thumb_image?$thumb_image:"";
 
@@ -505,7 +505,7 @@ class AppApiController extends Controller
                         $episode_info = Episodes::where('id',$watched_videos->video_id)->first();
                         if(!$watched_info || !$episode_info) continue;
 
-                        $thumb_image= URL::to('/'.$watched_info->video_image);   
+                        $thumb_image= niox_media_url($watched_info->video_image);   
 
                         $video_thumb_image=$thumb_image?$thumb_image:"";
 
@@ -556,7 +556,7 @@ class AppApiController extends Controller
                 {             
                         $movie_id= $upcoming_m_data->id;
                         $movie_title=  stripslashes($upcoming_m_data->video_title);
-                        $movie_poster=  URL::to('/'.$upcoming_m_data->video_image_thumb);
+                        $movie_poster=  niox_media_url($upcoming_m_data->video_image_thumb);
                         $movie_duration= $upcoming_m_data->duration;
                         $movie_access= $upcoming_m_data->video_access;
 
@@ -583,7 +583,7 @@ class AppApiController extends Controller
                    
                     $show_id= $upcoming_s_data->id;
                     $show_title=  stripslashes($upcoming_s_data->series_name);
-                    $show_poster=  URL::to('/'.$upcoming_s_data->series_poster);
+                    $show_poster=  niox_media_url($upcoming_s_data->series_poster);
                     $show_access= $upcoming_s_data->series_access;
                     
                     $response['upcoming_series'][]=array("show_id"=>$show_id,"show_title"=>stripslashes($show_title),"show_poster"=>$show_poster,"show_access"=>$show_access);               
@@ -617,7 +617,7 @@ class AppApiController extends Controller
                         $video_type="Movie";
                         $video_title= $movies_info->video_title;
                         $video_access= $movies_info->video_access;
-                        $video_image=\URL::to('/'.$movies_info->video_image_thumb); 
+                        $video_image=niox_media_url($movies_info->video_image_thumb); 
                         $movie_duration= $movies_info->duration;
 
                     $home_content1[]= array("video_id"=>$video_id,"video_slug"=>$movies_info->video_slug,"video_type"=>$video_type,"video_title"=>stripslashes($video_title),"movie_duration"=>$movie_duration,"video_access"=>$video_access,"video_image"=>$video_image);     
@@ -645,7 +645,7 @@ class AppApiController extends Controller
                         $video_type="Shows";
                         $video_title= $series_info->series_name;
                         $video_access= $series_info->series_access;
-                        $video_image=\URL::to('/'.$series_info->series_poster);
+                        $video_image=niox_media_url($series_info->series_poster);
 
                         
                         $home_content2[]= array("video_id"=>$video_id,"video_slug"=>$series_info->series_slug,"video_type"=>$video_type,"video_title"=>stripslashes($video_title),"video_access"=>$video_access,"video_image"=>$video_image);
@@ -688,7 +688,7 @@ class AppApiController extends Controller
                     $video_type="Movie";
                     $video_title= $movies_info->video_title;
                     $video_access= $movies_info->video_access;
-                    $video_image=\URL::to('/'.$movies_info->video_image_thumb); 
+                    $video_image=niox_media_url($movies_info->video_image_thumb); 
                     $movie_duration= $movies_info->duration;
 
                     $home_content1[]= array("video_id"=>$video_id,"video_slug"=>$movies_info->video_slug,"video_type"=>$video_type,"video_title"=>stripslashes($video_title),"video_access"=>$video_access,"movie_duration"=>$movie_duration,"video_image"=>$video_image);
@@ -713,7 +713,7 @@ class AppApiController extends Controller
                     $video_type="Shows";
                     $video_title= $series_info->series_name;
                     $video_access= $series_info->series_access;
-                    $video_image=\URL::to('/'.$series_info->series_poster);
+                    $video_image=niox_media_url($series_info->series_poster);
                     
 
                     $home_content2[]= array("video_id"=>$video_id,"video_slug"=>$series_info->series_slug,"video_type"=>$video_type,"video_title"=>stripslashes($video_title),"video_access"=>$video_access,"video_image"=>$video_image);
@@ -825,7 +825,7 @@ class AppApiController extends Controller
                 {   
                         $show_id= $series_data->id;
                         $show_title=  stripslashes($series_data->series_name);
-                        $show_poster=  URL::to('/'.$series_data->series_poster);
+                        $show_poster=  niox_media_url($series_data->series_poster);
                         $show_access= $series_data->series_access;
                         
                         $response[]=array("show_id"=>$show_id,"show_title"=>$show_title,"show_poster"=>$show_poster,"show_access"=>$show_access);            
@@ -888,7 +888,7 @@ class AppApiController extends Controller
                 {   
                         $show_id= $series_data->id;
                         $show_title=  stripslashes($series_data->series_name);
-                        $show_poster=  URL::to('/'.$series_data->series_poster);
+                        $show_poster=  niox_media_url($series_data->series_poster);
                         $show_access= $series_data->series_access;
 
                         $content_rating= $series_data->content_rating?$series_data->content_rating:'';
@@ -914,7 +914,7 @@ class AppApiController extends Controller
 
         foreach($slider as $slider_data)
         { 
-            $response['slider'][]=array("slider_title"=>stripslashes($slider_data->slider_title),"slider_type"=>$slider_data->slider_type,"slider_post_id"=>$slider_data->slider_post_id,"slider_image"=>\URL::to('/'.$slider_data->slider_image));
+            $response['slider'][]=array("slider_title"=>stripslashes($slider_data->slider_title),"slider_type"=>$slider_data->slider_type,"slider_post_id"=>$slider_data->slider_post_id,"slider_image"=>niox_media_url($slider_data->slider_image));
         }
 
         if(isset($get_data['filter']))
@@ -959,7 +959,7 @@ class AppApiController extends Controller
             {   
                     $show_id= $series_data->id;
                     $show_title=  stripslashes($series_data->series_name);
-                    $show_poster=  URL::to('/'.$series_data->series_poster);
+                    $show_poster=  niox_media_url($series_data->series_poster);
 
                     $content_rating= $series_data->content_rating?$series_data->content_rating:'';
 
@@ -993,7 +993,7 @@ class AppApiController extends Controller
 
         $series_info = Series::where('status',1)->where('id',$series_id)->first();
 
-        $show_poster=  $series_info->series_poster?URL::to('/'.$series_info->series_poster):"";
+        $show_poster=  $series_info->series_poster?niox_media_url($series_info->series_poster):"";
 
         $show_lang=Language::getLanguageInfo($series_info->series_lang_id,'language_name');
 
@@ -1026,7 +1026,7 @@ class AppApiController extends Controller
                 
                 if($ad_image) 
                 {
-                    $ad_image_url= URL::to('/'.$ad_image);
+                    $ad_image_url= niox_media_url($ad_image);
                 }                             
                 else
                 {
@@ -1056,7 +1056,7 @@ class AppApiController extends Controller
  
                 if($ad_image) 
                 {
-                    $ad_image_url= URL::to('/'.$ad_image);
+                    $ad_image_url= niox_media_url($ad_image);
                 }                             
                 else
                 {
@@ -1085,7 +1085,7 @@ class AppApiController extends Controller
             {   
                     $season_id= $season_data->id;
                     $season_name=  stripslashes($season_data->season_name);
-                    $season_poster=  URL::to('/'.$season_data->season_poster);
+                    $season_poster=  niox_media_url($season_data->season_poster);
                     $season_trailer_url= $season_data->trailer_url;    
 
 
@@ -1107,7 +1107,7 @@ class AppApiController extends Controller
             {   
                     $show_id= $series_data->id;
                     $show_title=  stripslashes($series_data->series_name);
-                    $show_poster=  URL::to('/'.$series_data->series_poster);
+                    $show_poster=  niox_media_url($series_data->series_poster);
                     $content_rating= $series_data->content_rating?$series_data->content_rating:'';
 
                     $show_access= $series_data->series_access;
@@ -1145,7 +1145,7 @@ class AppApiController extends Controller
             {   
                     $season_id= $season_data->id;
                     $season_name=  stripslashes($season_data->season_name);
-                    $season_poster=  URL::to('/'.$season_data->season_poster);
+                    $season_poster=  niox_media_url($season_data->season_poster);
                     
                     $response[]=array("season_id"=>$season_id,"season_name"=>$season_name,"season_poster"=>$season_poster);            
             }
@@ -1184,7 +1184,7 @@ class AppApiController extends Controller
                      
                     $episode_id= $episode_data->id;
                     $episode_title=  stripslashes($episode_data->video_title);
-                    $episode_image=  URL::to('/'.$episode_data->video_image);
+                    $episode_image=  niox_media_url($episode_data->video_image);
                     $video_access=  $episode_data->video_access;
                     $description=  stripslashes($episode_data->video_description);
                     
@@ -1197,7 +1197,7 @@ class AppApiController extends Controller
 
                     if($video_type=="Local")
                     {
-                        $video_url=  $episode_data->video_url?URL::to('/'.$episode_data->video_url):"";
+                        $video_url=  $episode_data->video_url?niox_media_url($episode_data->video_url):"";
                     }
                     else
                     {
@@ -1249,7 +1249,7 @@ class AppApiController extends Controller
                             
                              if($ad_image) 
                              {
-                                $ad_image_url= URL::to('/'.$ad_image);
+                                $ad_image_url= niox_media_url($ad_image);
                              }                             
                              else
                              {
@@ -1280,7 +1280,7 @@ class AppApiController extends Controller
                             
                              if($ad_image) 
                              {
-                                $ad_image_url= URL::to('/'.$ad_image);
+                                $ad_image_url= niox_media_url($ad_image);
                              }                             
                              else
                              {
@@ -1410,7 +1410,7 @@ class AppApiController extends Controller
 
         foreach($slider as $slider_data)
         { 
-            $response['slider'][]=array("slider_title"=>stripslashes($slider_data->slider_title),"slider_type"=>$slider_data->slider_type,"slider_post_id"=>$slider_data->slider_post_id,"slider_image"=>\URL::to('/'.$slider_data->slider_image));
+            $response['slider'][]=array("slider_title"=>stripslashes($slider_data->slider_title),"slider_type"=>$slider_data->slider_type,"slider_post_id"=>$slider_data->slider_post_id,"slider_image"=>niox_media_url($slider_data->slider_image));
         }
 
         if(isset($get_data['filter']))
@@ -1453,7 +1453,7 @@ class AppApiController extends Controller
                   
                     $movie_id= $movie_data->id;
                     $movie_title= stripslashes($movie_data->video_title); 
-                    $movie_poster= URL::to('/'.$movie_data->video_image_thumb);
+                    $movie_poster= niox_media_url($movie_data->video_image_thumb);
                     $movie_duration= $movie_data->duration;
                     $movie_access= $movie_data->video_access;
 
@@ -1520,7 +1520,7 @@ class AppApiController extends Controller
                   
                     $movie_id= $movie_data->id;
                     $movie_title= stripslashes($movie_data->video_title); 
-                    $movie_poster= URL::to('/'.$movie_data->video_image_thumb);
+                    $movie_poster= niox_media_url($movie_data->video_image_thumb);
                     $movie_duration= $movie_data->duration;
                     $movie_access= $movie_data->video_access;
 
@@ -1587,7 +1587,7 @@ class AppApiController extends Controller
                   
                     $movie_id= $movie_data->id;
                     $movie_title= stripslashes($movie_data->video_title); 
-                    $movie_poster= URL::to('/'.$movie_data->video_image_thumb);
+                    $movie_poster= niox_media_url($movie_data->video_image_thumb);
                     $movie_duration= $movie_data->duration;
                     $movie_access= $movie_data->video_access;
 
@@ -1637,7 +1637,7 @@ class AppApiController extends Controller
 
         $movie_id= $movies_info->id;
         $movie_title=  stripslashes($movies_info->video_title);
-        $movie_image=  URL::to('/'.$movies_info->video_image);
+        $movie_image=  niox_media_url($movies_info->video_image);
         $movie_access=  $movies_info->video_access;
         $description=  stripslashes($movies_info->video_description);
         
@@ -1651,7 +1651,7 @@ class AppApiController extends Controller
         if($video_type=="Local")
         {
             
-            $video_url=  $movies_info->video_url?URL::to('/'.$movies_info->video_url):"";
+            $video_url=  $movies_info->video_url?niox_media_url($movies_info->video_url):"";
         }
         else
         {
@@ -1699,7 +1699,7 @@ class AppApiController extends Controller
                 
                 if($ad_image) 
                 {
-                    $ad_image_url= URL::to('/'.$ad_image);
+                    $ad_image_url= niox_media_url($ad_image);
                 }                             
                 else
                 {
@@ -1728,7 +1728,7 @@ class AppApiController extends Controller
                 
                 if($ad_image) 
                 {
-                    $ad_image_url= URL::to('/'.$ad_image);
+                    $ad_image_url= niox_media_url($ad_image);
                 }                             
                 else
                 {
@@ -1786,7 +1786,7 @@ class AppApiController extends Controller
                 {   
                     $r_movie_id= $related_movies_data->id;
                     $r_movie_title=  stripslashes($related_movies_data->video_title);
-                    $r_movie_poster=  URL::to('/'.$related_movies_data->video_image_thumb);
+                    $r_movie_poster=  niox_media_url($related_movies_data->video_image_thumb);
                     $r_movie_access=  $related_movies_data->video_access;
                     $r_duration=  $related_movies_data->duration;
 
@@ -1868,7 +1868,7 @@ class AppApiController extends Controller
                           
                             $movie_id= $movie_data->id;
                             $movie_title= stripslashes($movie_data->video_title); 
-                            $movie_poster= URL::to('/'.$movie_data->video_image_thumb);
+                            $movie_poster= niox_media_url($movie_data->video_image_thumb);
                             $movie_duration= $movie_data->duration;
                             $movie_access= $movie_data->video_access;
 
@@ -1900,7 +1900,7 @@ class AppApiController extends Controller
                     {   
                             $show_id= $series_data->id;
                             $show_title=  stripslashes($series_data->series_name);
-                            $show_poster=  URL::to('/'.$series_data->series_poster);
+                            $show_poster=  niox_media_url($series_data->series_poster);
                             $show_access= $series_data->series_access;
                             
                             $response['shows'][]=array("show_id"=>$show_id,"show_slug"=>$series_data->series_slug,"show_title"=>$show_title,"show_poster"=>$show_poster,"show_access"=>$show_access);            
@@ -1964,7 +1964,7 @@ class AppApiController extends Controller
 
                             $post_title= stripslashes($movies_info->video_title);
 
-                            $post_image= URL::to('/'.$movies_info->video_image); 
+                            $post_image= niox_media_url($movies_info->video_image); 
 
                             $video_thumb_image=$post_image?$post_image:"";
 
@@ -1986,7 +1986,7 @@ class AppApiController extends Controller
 
                             $post_title= stripslashes($episode_info->video_title);
 
-                            $post_image= URL::to('/'.$episode_info->video_image); 
+                            $post_image= niox_media_url($episode_info->video_image); 
 
                             $video_thumb_image=$post_image?$post_image:"";
                             $series_slug = Series::getSeriesInfo($post_id, 'series_slug');
@@ -2064,7 +2064,7 @@ class AppApiController extends Controller
         
          if($ad_image) 
          {
-            $ad_image_url= URL::to('/'.$ad_image);
+            $ad_image_url= niox_media_url($ad_image);
          }                             
          else
          {
@@ -2089,7 +2089,7 @@ class AppApiController extends Controller
                 {   
                     $r_movie_id= $related_movies_data->id;
                     $r_movie_title=  stripslashes($related_movies_data->video_title);
-                    $r_movie_poster=  URL::to('/'.$related_movies_data->video_image_thumb);
+                    $r_movie_poster=  niox_media_url($related_movies_data->video_image_thumb);
                     $r_movie_access=  $related_movies_data->video_access;
                     $r_duration=  $related_movies_data->duration;
 
@@ -2117,7 +2117,7 @@ class AppApiController extends Controller
                 {   
                         $show_id= $series_data->id;
                         $show_title=  stripslashes($series_data->series_name);
-                        $show_poster=  URL::to('/'.$series_data->series_poster);
+                        $show_poster=  niox_media_url($series_data->series_poster);
                         $content_rating= $series_data->content_rating?$series_data->content_rating:'';
                         $show_access= $series_data->series_access;
                         
@@ -2157,7 +2157,7 @@ class AppApiController extends Controller
         
          if($ad_image) 
          {
-            $ad_image_url= URL::to('/'.$ad_image);
+            $ad_image_url= niox_media_url($ad_image);
          }                             
          else
          {
@@ -2182,7 +2182,7 @@ class AppApiController extends Controller
                 {   
                     $r_movie_id= $related_movies_data->id;
                     $r_movie_title=  stripslashes($related_movies_data->video_title);
-                    $r_movie_poster=  URL::to('/'.$related_movies_data->video_image_thumb);
+                    $r_movie_poster=  niox_media_url($related_movies_data->video_image_thumb);
                     $r_movie_access=  $related_movies_data->video_access;
                     $r_duration=  $related_movies_data->duration;
 
@@ -2210,7 +2210,7 @@ class AppApiController extends Controller
                 {   
                         $show_id= $series_data->id;
                         $show_title=  stripslashes($series_data->series_name);
-                        $show_poster=  URL::to('/'.$series_data->series_poster);
+                        $show_poster=  niox_media_url($series_data->series_poster);
                         $content_rating= $series_data->content_rating?$series_data->content_rating:'';
                         $show_access= $series_data->series_access;
                         
@@ -2361,7 +2361,7 @@ class AppApiController extends Controller
                 
                     $movie_id= $movie_data->id;
                     $movie_title= stripslashes($movie_data->video_title); 
-                    $movie_poster= URL::to('/'.$movie_data->video_image_thumb);
+                    $movie_poster= niox_media_url($movie_data->video_image_thumb);
                     $movie_duration= $movie_data->duration;
                     $movie_access= $movie_data->video_access;
 
@@ -2471,7 +2471,7 @@ class AppApiController extends Controller
             {   
                     $show_id= $series_data->id;
                     $show_title=  stripslashes($series_data->series_name);
-                    $show_poster=  URL::to('/'.$series_data->series_poster);
+                    $show_poster=  niox_media_url($series_data->series_poster);
 
                     $content_rating= $series_data->content_rating?$series_data->content_rating:'';
                     
@@ -2501,7 +2501,7 @@ class AppApiController extends Controller
         $slider= Slider::where('status',1)->whereRaw("find_in_set('Masala',slider_display_on)")->orderby('id','DESC')->get();
 
         foreach($slider as $slider_data) { 
-            $response['slider'][]=array("slider_title"=>stripslashes($slider_data->slider_title),"slider_type"=>$slider_data->slider_type,"slider_post_id"=>$slider_data->slider_post_id,"slider_image"=>\URL::to('/'.$slider_data->slider_image));
+            $response['slider'][]=array("slider_title"=>stripslashes($slider_data->slider_title),"slider_type"=>$slider_data->slider_type,"slider_post_id"=>$slider_data->slider_post_id,"slider_image"=>niox_media_url($slider_data->slider_image));
         }
 
         if($request->has('filter')) {
@@ -2527,7 +2527,7 @@ class AppApiController extends Controller
             foreach($series_list as $series_data) {   
                     $show_id= $series_data->id;
                     $show_title=  stripslashes($series_data->series_name);
-                    $show_poster=  URL::to('/'.$series_data->series_poster);
+                    $show_poster=  niox_media_url($series_data->series_poster);
                     $content_rating= $series_data->content_rating?$series_data->content_rating:'';
                     $series_access= $series_data->series_access;
                     
@@ -2570,7 +2570,7 @@ class AppApiController extends Controller
                 foreach($series_list as $series_data) {   
                         $show_id= $series_data->id;
                         $show_title=  stripslashes($series_data->series_name);
-                        $show_poster=  URL::to('/'.$series_data->series_poster);
+                        $show_poster=  niox_media_url($series_data->series_poster);
                         $show_access= $series_data->series_access;
                         
                         $response[]=array("masala_id"=>$show_id,"masala_title"=>$show_title,"masala_poster"=>$show_poster,"masala_access"=>$show_access);            
@@ -2612,7 +2612,7 @@ class AppApiController extends Controller
                 foreach($series_list as $series_data) {   
                         $show_id= $series_data->id;
                         $show_title=  stripslashes($series_data->series_name);
-                        $show_poster=  URL::to('/'.$series_data->series_poster);
+                        $show_poster=  niox_media_url($series_data->series_poster);
                         $show_access= $series_data->series_access;
                         $content_rating= $series_data->content_rating?$series_data->content_rating:'';
                         
@@ -2638,7 +2638,7 @@ class AppApiController extends Controller
              return Response::json(['Niox_Play_App' => [], 'status_code' => 200]);
         }
 
-        $show_poster=  $series_info->series_poster?URL::to('/'.$series_info->series_poster):"";
+        $show_poster=  $series_info->series_poster?niox_media_url($series_info->series_poster):"";
         $show_lang=Language::getLanguageInfo($series_info->series_lang_id,'language_name');
 
         $genre_list = [];
@@ -2654,14 +2654,14 @@ class AppApiController extends Controller
         $season_list = Season::where('status',1)->where('series_id',$series_id)->get();
        if($season_list->count()) { 
             foreach($season_list as $season_data) {   
-                    $response['season_list'][]=array("season_id"=>$season_data->id,"season_name"=>stripslashes($season_data->season_name),"season_poster"=>URL::to('/'.$season_data->season_poster),"trailer_url"=>$season_data->trailer_url);            
+                    $response['season_list'][]=array("season_id"=>$season_data->id,"season_name"=>stripslashes($season_data->season_name),"season_poster"=>niox_media_url($season_data->season_poster),"trailer_url"=>$season_data->trailer_url);            
             }
        } else { $response['season_list']=array(); }
 
        $series_list = Series::where('status','1')->where('series_type','masala')->where('id',"!=",$series_info->id)->where('series_lang_id',$series_info->series_lang_id)->orderBy('id','DESC')->take(5)->get();
        if($series_list->count()) { 
             foreach($series_list as $series_data) {   
-                    $response['related_masalas'][]=array("masala_id"=>$series_data->id,"content_rating"=>$series_data->content_rating?$series_data->content_rating:'',"masala_access"=>$series_data->series_access,"masala_title"=>stripslashes($series_data->series_name),"masala_poster"=>URL::to('/'.$series_data->series_poster));            
+                    $response['related_masalas'][]=array("masala_id"=>$series_data->id,"content_rating"=>$series_data->content_rating?$series_data->content_rating:'',"masala_access"=>$series_data->series_access,"masala_title"=>stripslashes($series_data->series_name),"masala_poster"=>niox_media_url($series_data->series_poster));            
             }
        } else { $response['related_masalas']=array(); }
 
@@ -2676,7 +2676,7 @@ class AppApiController extends Controller
         $response = [];
         if($season_list->count()) { 
             foreach($season_list as $season_data) {   
-                    $response[]=array("season_id"=>$season_data->id,"season_name"=>stripslashes($season_data->season_name),"season_poster"=>URL::to('/'.$season_data->season_poster));            
+                    $response[]=array("season_id"=>$season_data->id,"season_name"=>stripslashes($season_data->season_name),"season_poster"=>niox_media_url($season_data->season_poster));            
             }
         }
         return Response::json(array('Niox_Play_App' => $response, 'status_code' => 200));
@@ -2698,7 +2698,7 @@ class AppApiController extends Controller
                 $episode_slug= $episode_data->video_slug;
                 $episode_id= $episode_data->id;
                 $episode_title=  stripslashes($episode_data->video_title);
-                $episode_image=  URL::to('/'.$episode_data->video_image);
+                $episode_image=  niox_media_url($episode_data->video_image);
                 $video_access=  $episode_data->video_access;
                 $description=  stripslashes($episode_data->video_description);
                 $duration=  $episode_data->duration;
@@ -2706,7 +2706,7 @@ class AppApiController extends Controller
                 $video_type=  $episode_data->video_type;
                 $imdb_rating=$episode_data->imdb_rating ?? "";
 
-                $video_url=  $episode_data->video_url ? ($video_type=="Local" ? URL::to('/'.$episode_data->video_url) : URL::to($episode_data->video_url)) : "";
+                $video_url=  $episode_data->video_url ? ($video_type=="Local" ? niox_media_url($episode_data->video_url) : URL::to($episode_data->video_url)) : "";
                 $video_url_480=  $episode_data->video_url_480 ? URL::to($episode_data->video_url_480) : '';
                 $video_url_720=  $episode_data->video_url_720 ? URL::to($episode_data->video_url_720) : '';
                 $video_url_1080=  $episode_data->video_url_1080 ? URL::to($episode_data->video_url_1080) : '';
@@ -2741,7 +2741,7 @@ class AppApiController extends Controller
                     foreach(explode(',',$series_actor_ids) as $actor_ids) {   
                         $ad_info = ActorDirector::where('id',$actor_ids)->first(); 
                         $ad_name= $ad_info->ad_name ?? '';
-                        $ad_image_url= !empty($ad_info->ad_image) ? URL::to('/'.$ad_info->ad_image) : URL::to('images/user_icon.png');
+                        $ad_image_url= !empty($ad_info->ad_image) ? niox_media_url($ad_info->ad_image) : URL::to('images/user_icon.png');
                         $actor_list[]=array('ad_id'=>$actor_ids,'ad_name'=>$ad_name,'ad_image'=>$ad_image_url);
                     }
                 }
@@ -2752,7 +2752,7 @@ class AppApiController extends Controller
                     foreach(explode(',',$series_director_ids) as $director_ids) {   
                         $ad_info = ActorDirector::where('id',$director_ids)->first(); 
                         $ad_name= $ad_info->ad_name ?? '';
-                        $ad_image_url= !empty($ad_info->ad_image) ? URL::to('/'.$ad_info->ad_image) : URL::to('images/user_icon.png');
+                        $ad_image_url= !empty($ad_info->ad_image) ? niox_media_url($ad_info->ad_image) : URL::to('images/user_icon.png');
                         $director_list[]=array('ad_id'=>$director_ids,'ad_name'=>$ad_name,'ad_image'=>$ad_image_url);
                     }
                 }
@@ -2858,7 +2858,7 @@ class AppApiController extends Controller
                     "masala_access" => $series_data->series_access,
                     "content_rating" => $series_data->content_rating ?? '',
                     "masala_title" => stripslashes($series_data->series_name),
-                    "masala_poster" => URL::to('/'.$series_data->series_poster)
+                    "masala_poster" => niox_media_url($series_data->series_poster)
                 );            
             }
         }
